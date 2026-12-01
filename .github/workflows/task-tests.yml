@@ -1,7 +1,9 @@
 name: Container task interface tests
 on:
   pull_request:
+    types: [auto_merge_enabled]
     branches: [main, staging]
+  merge_group:
   push:
     branches: [main, staging]
 permissions:
