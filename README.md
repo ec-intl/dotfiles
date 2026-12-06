@@ -176,3 +176,12 @@ and preserves subsequent administration edits. The older instance-maker
 
 Use `dcpu ci-testing` and `dcpu ci-linting` for local container checks. Tests replace
 server commands with isolated fixtures; they never prune the host or contact AWS.
+
+### Service-owned image preparation
+
+For a named service, host bootstrap creates the directory
+`~/.config/eci/services/<repository>`. Inspect the checkout’s
+`.eci/compose-tasks` and executable `.eci/compose-task` before registration.
+After updating the selected branch, `start-server` invokes the registered task
+as `prepare <branch>` and starts it only on success. The task owns image pulls.
+Existing sites without this registration continue their usual preparation.

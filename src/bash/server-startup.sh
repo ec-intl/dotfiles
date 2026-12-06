@@ -38,25 +38,43 @@ _eci_validate_server_arguments() {
   fi
 }
 
+_eci_check_server_task() {
+  if [[ ! -x .eci/compose-task ]] || ! grep -Fxq -- "$1" .eci/compose-tasks; then
+    echo "Registered service requires an executable .eci/compose-task and listed task: $1" >&2
+    return 1
+  fi
+}
+
 _eci_start_server() (
   set -eo pipefail
   _eci_validate_server_arguments start-server "$@" || exit "$?"
   repository="$1"
   branch="${2-production}"
-  _eci_prepare_server_images "$repository" "$branch"
+  registration="$HOME/.config/eci/services/$repository"
+  if [[ ! -d "$registration" ]]; then
+    _eci_prepare_server_images "$repository" "$branch"
+  fi
   echo "Updating $repository checkout to $branch..."
   cd "$HOME/$repository"
   git checkout "$branch"
   git pull
   echo "Starting $repository ($branch)..."
   # A registered application task may share image preparation with dcpu.
-  export ECI_SERVER_IMAGES_READY="$repository:$branch"
+  if [[ -d "$registration" ]]; then
+    unset ECI_SERVER_IMAGES_READY
+    _eci_check_server_task "$branch"
+    ./.eci/compose-task prepare "$branch"
+  else
+    export ECI_SERVER_IMAGES_READY="$repository:$branch"
+  fi
   if [[ "$branch" == staging ]]; then
     dcpu "$branch"
   else
     dcpud "$branch"
   fi
-  rm -rf "$HOME/deployments/"
+  if [[ ! -d "$registration" ]]; then
+    rm -rf "$HOME/deployments/"
+  fi
   echo 'Server started successfully.'
 )
 
@@ -67,6 +85,9 @@ _eci_stop_server() (
   branch="${2-production}"
   cd "$HOME/$repository" || exit "$?"
   echo "Stopping $repository ($branch)..."
+  if [[ -d "$HOME/.config/eci/services/$repository" ]]; then
+    _eci_check_server_task "$branch" || exit "$?"
+  fi
   dcpd "$branch" || exit "$?"
   echo 'Server stopped successfully.'
 )

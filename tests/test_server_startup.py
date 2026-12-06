@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class ServerStartupTests(unittest.TestCase):
     def run_start(
         self, branch="production", fail="", registered=False, conditional=False,
-        action="start", repository="ecisite",
+        action="start", repository="ecisite", service=False,
     ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -34,6 +34,8 @@ class ServerStartupTests(unittest.TestCase):
                     "exit 0\n"
                 )
                 path.chmod(0o755)
+            if service:
+                (home / ".config/eci/services/ecisite").mkdir(parents=True)
             if registered:
                 (repo / ".eci").mkdir()
                 (repo / ".eci/compose-tasks").write_text("production\n")
@@ -41,6 +43,9 @@ class ServerStartupTests(unittest.TestCase):
                 handler.write_text(
                     '#!/bin/bash\necho "task $* $ECI_SERVER_IMAGES_READY" >> "$CALL_LOG"\n'
                 )
+                if service:
+                    with handler.open("a") as script:
+                        script.write('if [[ "task $*" == "$FAIL_COMMAND" ]]; then exit 47; fi\n')
                 handler.chmod(0o755)
             command = [
                 "bash", "-c",
@@ -50,6 +55,8 @@ class ServerStartupTests(unittest.TestCase):
             ]
             if branch is not None:
                 command.append(branch)
+            if service:
+                command = [str(ROOT / "bin" / f"{action}-server"), repository]
             if conditional:
                 command = [
                     "bash", "-c",
@@ -74,6 +81,22 @@ class ServerStartupTests(unittest.TestCase):
             )
             calls = log.read_text().splitlines() if log.exists() else []
             return result, calls, (home / "deployments").exists()
+
+    def test_service_owns_preparation_and_lifecycle(self):
+        for action, operations in (("start", ["prepare", "up-detached"]),
+                                   ("stop", ["down"]),
+                                   ("restart", ["down", "prepare", "up-detached"])):
+            result, calls, _ = self.run_start(action=action, registered=True, service=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([c.split()[1] for c in calls if c.startswith("task ")], operations)
+            self.assertFalse(any(c.startswith(("aws ", "sudo ", "docker ")) for c in calls))
+
+    def test_service_fails_closed(self):
+        for registered in (True, False):
+            result, calls, _ = self.run_start(registered=registered, service=True,
+                                              fail="task prepare production")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(any("up-detached" in c or "docker " in c for c in calls))
 
     def test_production_retains_prune_pulls_checkout_and_detached_start(self):
         result, calls, reports_exist = self.run_start()
