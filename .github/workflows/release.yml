@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ secrets.RPAT }}
+          token: ${{ github.token }}
       - name: Promote and publish the reviewed main commit
         env:
           GH_TOKEN: ${{ github.token }}
