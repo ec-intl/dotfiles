@@ -90,6 +90,17 @@ extract() {
 }
 
 
+# Start a branch from updated production.
+gpb() {
+  if [[ $# != 1 || -z $1 ]]; then
+    echo 'Usage: gpb <new-branch>' >&2
+    return 2
+  fi
+  git switch production &&
+    git pull --ff-only &&
+    git switch -c "$1"
+}
+
 # Git add commit and push
 gacp() {
   # This function automates the process of adding, committing, and pushing changes to a Git repository.
@@ -242,7 +253,7 @@ _eci_compose() {
       printf 'Registered task requires executable .eci/compose-task\n' >&2
       return 2
     fi
-    ./.eci/compose-task "$operation" "$task"
+    ./.eci/compose-task "$operation" "$task" "${@:3}"
     return $?
   fi
   case "$operation" in
@@ -255,10 +266,10 @@ _eci_compose() {
   esac
 }
 
-dcpu() { _eci_compose up "${1:-}"; }
+dcpu() { _eci_compose up "$@"; }
 dcpd() { _eci_compose down "${1:-}"; }
 dcpb() { _eci_compose build "${1:-}"; }
-dcpub() { _eci_compose up-build "${1:-}"; }
+dcpub() { _eci_compose up-build "$@"; }
 dcpud() { _eci_compose up-detached "${1:-}"; }
 # Run functions
 make_default_directories
