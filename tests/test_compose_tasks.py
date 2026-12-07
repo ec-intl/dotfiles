@@ -83,6 +83,8 @@ class ComposeTasks(unittest.TestCase):
                     ("dcpud", "up-detached"),
                 ]:
                     self.assertEqual(run(helper + " preview"), [operation, "preview"])
+                self.assertEqual(run("dcpu preview uk-squid 'two words'"),
+                                 ["up", "preview", "uk-squid", "two words"])
                 env["TASK_STATUS"] = "47"
                 run("dcpu preview", 47)
                 run("dcpu production", 47)
