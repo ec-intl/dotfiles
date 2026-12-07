@@ -1,7 +1,9 @@
 name: Container task interface tests
 on:
   pull_request:
+    types: [auto_merge_enabled]
     branches: [main, staging]
+  merge_group:
   push:
     branches: [main, staging]
 permissions:
@@ -15,4 +17,6 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y zsh
       - run: python3 -m unittest discover -s tests -p 'test_*.py'
       - name: Test guarded release synchronization
-        run: bash scripts/test-release-staging.sh
+        run: |
+          bash scripts/test-release-staging.sh
+          bash scripts/test-publish-github-release.sh

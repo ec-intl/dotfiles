@@ -11,7 +11,7 @@
   
   on:
     pull_request:
-      types: [opened, synchronize, reopened, auto_merge_enabled]
+      types: [auto_merge_enabled]
       branches: [staging]
     merge_group:
   
