@@ -9,20 +9,27 @@ concurrency:
   group: release
   cancel-in-progress: false
 jobs:
-  release-tasks:
+  publication:
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]') }}
     runs-on: ubuntu-latest
+    environment: release-branches
     permissions:
-      contents: write
+      contents: read
     steps:
+      - name: Create release branch token
+        id: release-app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ github.token }}
-      - name: Promote and publish the reviewed main commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          token: ${{ steps.release-app.outputs.token }}
+      - name: Publish distribution branches and synchronize staging
         shell: bash
         run: |
           set -euo pipefail
@@ -37,4 +44,25 @@ jobs:
             test "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA"
           fi
           bash scripts/sync-release-branches.sh "$GITHUB_SHA"
-          bash scripts/publish-github-release.sh "$tag" "$GITHUB_SHA"
+  release-tasks:
+    needs: publication
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Publish the reviewed main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main staging --tags
+          test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'origin/staging^{tree}')"
+          version=$(cat VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          bash scripts/publish-github-release.sh "v$version" "$GITHUB_SHA"
