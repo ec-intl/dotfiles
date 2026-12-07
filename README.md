@@ -49,6 +49,21 @@ To install the dotfiles, clone this repository to your 🏠 📂 and then 🏃 t
 
 Once you complete the installation steps, you will see a welcome message 📜.
 
+## Git shortcuts
+
+Run `gpb <new-branch>` in any checkout that tracks a production branch.
+For example, `gpb config/uk-squid` runs these three commands in order,
+stopping if one fails:
+
+```bash
+git switch production
+git pull --ff-only
+git switch -c config/uk-squid
+```
+
+Supply the full branch name. For example, `gpb fix/login` creates
+`fix/login`. The function is loaded alongside `gacp`.
+
 ## Container task interface
 
 Use `dcpu <task>` to perform a task and `dcpub <task>` to build and perform it.

@@ -90,6 +90,17 @@ extract() {
 }
 
 
+# Start a branch from updated production.
+gpb() {
+  if [[ $# != 1 || -z $1 ]]; then
+    echo 'Usage: gpb <new-branch>' >&2
+    return 2
+  fi
+  git switch production &&
+    git pull --ff-only &&
+    git switch -c "$1"
+}
+
 # Git add commit and push
 gacp() {
   # This function automates the process of adding, committing, and pushing changes to a Git repository.
