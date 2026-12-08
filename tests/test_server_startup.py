@@ -17,7 +17,7 @@ class ServerStartupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             home = root / "home"
-            repo = home / "ecisite"
+            repo = home / (repository if repository.isidentifier() else "ecisite")
             repo.mkdir(parents=True)
             (home / "dotfiles").symlink_to(ROOT, target_is_directory=True)
             binary = root / "bin"
@@ -29,8 +29,6 @@ class ServerStartupTests(unittest.TestCase):
                     "#!/bin/bash\n"
                     f'echo "{name} $*" >> "$CALL_LOG"\n'
                     f'if [[ "{name} $*" == "$FAIL_COMMAND" ]]; then exit 47; fi\n'
-                    f'if [[ "{name}" == aws ]]; then echo test-token; fi\n'
-                    f'if [[ "{name} $1" == "docker login" ]]; then cat >/dev/null; fi\n'
                     "exit 0\n"
                 )
                 path.chmod(0o755)
@@ -123,6 +121,14 @@ class ServerStartupTests(unittest.TestCase):
         )
         self.assertFalse(reports_exist)
 
+    def test_all_sites_pull_without_explicit_login(self):
+        for site in ("ecodesign", "ecisite", "ecilsite", "utatusite"):
+            with self.subTest(site=site):
+                result, calls, _ = self.run_start(repository=site)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"docker pull registry.example/{site}:production", calls)
+                self.assertFalse(any(c.startswith(("aws ", "docker login")) for c in calls))
+
     def test_staging_still_pulls_and_runs_foreground(self):
         result, calls, _ = self.run_start("staging")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -138,7 +144,6 @@ class ServerStartupTests(unittest.TestCase):
     def test_failures_stop_startup_and_retain_reports(self):
         for command in (
             "docker system prune -af",
-            "aws ecr get-login-password --region us-east-2",
             "docker pull registry.example/ecisite:production",
             "git pull",
             "docker compose --profile production up -d",
@@ -155,7 +160,6 @@ class ServerStartupTests(unittest.TestCase):
         for command in (
             "sudo chmod 666 /var/run/docker.sock",
             "docker system prune -af",
-            "aws ecr get-login-password --region us-east-2",
         ):
             with self.subTest(command=command):
                 result, calls, _ = self.run_start(fail=command, conditional=True)

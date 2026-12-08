@@ -11,9 +11,6 @@ _eci_prepare_server_images() (
   echo 'Preparing Docker access and reclaiming unused space...'
   sudo chmod 666 /var/run/docker.sock || exit "$?"
   docker system prune -af || exit "$?"
-  echo "Authenticating to $registry..."
-  aws ecr get-login-password --region us-east-2 |
-    docker login --username AWS --password-stdin "$registry" || exit "$?"
   echo "Pulling $repository:$branch and ECI proxy images..."
   # Keep the established image list. Each report retains its own output.
   for image in "$repository:$branch" ecisite:dante-proxy ecisite:squid-proxy; do
