@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Start a server configuration branch at the published production revision.
+set -euo pipefail
+if [[ $# != 1 || ! $1 =~ ^[a-z][a-z0-9-]*$ ]]; then
+  echo 'Usage: config-server <server-name>' >&2
+  exit 2
+fi
+branch="config/$1"
+if git show-ref --verify --quiet "refs/heads/$branch"; then
+  echo "Branch already exists. Resume with: git switch $branch" >&2
+  exit 1
+fi
+if [[ -n $(git status --porcelain) ]]; then
+  echo 'Commit or stash local changes before starting a configuration branch.' >&2
+  exit 1
+fi
+git fetch origin refs/heads/production:refs/remotes/origin/production
+if git show-ref --verify --quiet refs/heads/production; then
+  git merge-base --is-ancestor production origin/production || {
+    echo 'Local production has unpublished history.' >&2
+    exit 1
+  }
+  git switch production
+  git merge --ff-only origin/production
+else
+  git switch --track origin/production
+fi
+git switch --no-track -c "$branch"
