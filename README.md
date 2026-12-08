@@ -161,7 +161,7 @@ If you have any problems with the dotfiles, please open an issue in this reposit
 
 The installed `start-server <repository> [branch]` command preserves the existing
 startup sequence: prepare Docker access, prune unused resources to reclaim disk
-space, authenticate, pull the application and ECI proxy images, update the
+space, use the configured ECR credential helper to pull the application and ECI proxy images, update the
 checkout, and launch through the shared Compose interface. Staging runs in the
 foreground; other branches run detached. Failures stop startup and retain the
 pull reports in `~/deployments`; successful completion removes that directory.
