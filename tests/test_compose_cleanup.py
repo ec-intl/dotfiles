@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "src/bash"
 MODULE = runpy.run_path(str(SOURCE / "compose_cleanup.py"))
@@ -62,6 +62,87 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(check(item, "other"))
         self.assertFalse(check(dict(item, Mounts=["volume"]), "own"))
         self.assertFalse(check(dict(item, State={"Status": "running"}), "own"))
+
+    def test_automatic_label(self):
+        """Check profile ownership without a repository label or file edits."""
+        # 1. Provide a real Compose input path and simulate the resolved model.
+        task = "ci-testing"
+        self.client.context = MODULE["CONTEXT"]
+        self.client.run.return_value = ""
+        model = {"name": "fixture", "services": {task: {}}}
+        with tempfile.TemporaryDirectory() as directory:
+            self.cleanup.directory = Path(directory)
+            source = self.cleanup.directory / "compose.yaml"
+            source.touch()
+
+            def render(args):
+                """Return the fixture model with the supplied override applied."""
+                # 1. Load only the private label file supplied to Compose.
+                result = json.loads(json.dumps(model))
+                if "-f" in args:
+                    overlay = Path(args[args.index("config") - 1])
+                    result.update(json.loads(overlay.read_text()))
+                return json.dumps(result)
+
+            # 2. Confirm build dispatch, status propagation and override removal.
+            with patch.dict(os.environ, {"COMPOSE_FILE": str(source)}), patch(
+                "subprocess.check_output", side_effect=render
+            ), patch("subprocess.call", return_value=47) as call:
+                self.assertEqual(self.cleanup.profile(task, "up-build", "own"), 47)
+                args = call.call_args.args[0]
+                self.assertEqual(args[-2:], ["up", "--build"])
+                self.assertIn("-f", args)
+                self.assertFalse(Path(args[-3]).exists())
+                self.assertEqual(source.read_text(), "")
+                # 3. Leave a pre-existing service on its original configuration.
+                self.client.run.return_value = "existing"
+                self.cleanup.profile(task, "up", "own")
+                self.assertNotIn("-f", call.call_args.args[0])
+
+    def test_log_before_removal(self):
+        """Verify private log storage, data retention and failure safety."""
+        # 1. Supply a stopped service owned by the current invocation.
+        uid = "b" * 64
+        record = json.dumps(
+            [
+                {
+                    "Id": uid,
+                    "State": {"Status": "exited"},
+                    "Config": {
+                        "Labels": {
+                            MODULE["RUN_LABEL"]: "own",
+                            "com.docker.compose.project.working_dir": str(Path.cwd()),
+                            "com.docker.compose.service": "ci-docs",
+                        }
+                    },
+                    "Mounts": [],
+                    "HostConfig": {"RestartPolicy": {"Name": "no"}},
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            Path, "home", return_value=Path(directory)
+        ):
+            # 2. A writable layer or failed log capture prevents removal.
+            runner = self.client.run
+            runner.side_effect = [uid, record, "A /data"]
+            self.cleanup.finish([], "own")
+            self.client.save_logs.assert_not_called()
+            runner.side_effect = [uid, record, "", record, "", ""]
+            self.client.save_logs.side_effect = lambda _, stream: stream.write(b"test")
+            self.cleanup.finish([], "own")
+            (log,) = Path(directory).rglob("*.log")
+            self.assertEqual(log.read_bytes(), b"test")
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+            runner.assert_called_with("container", "rm", uid)
+            # 3. Keep the container when logging fails.
+            log.unlink()
+            runner.reset_mock()
+            runner.side_effect = [uid, record, ""]
+            self.client.save_logs.side_effect = OSError
+            with self.assertRaises(OSError):
+                self.cleanup.finish([], "own")
+            self.assertFalse(any("rm" in c.args for c in runner.call_args_list))
 
     def test_engine_change(self):
         """Never apply a prior engine's baseline to a different engine."""

@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -117,6 +118,10 @@ class ImageRetention:
         return len(tags) <= 1
 
 
+CI_SERVICES = ("ci-testing", "ci-linting", "ci-docs")
+RUN_LABEL = "com.ec-intl.run"
+
+
 @dataclass
 class ComposeCleanup:
     """Coordinate image retention and per-invocation container ownership."""
@@ -154,10 +159,10 @@ class ComposeCleanup:
             item["State"]["Status"] == "exited"
             and not item["Mounts"]
             and item["HostConfig"]["RestartPolicy"]["Name"] in ("", "no")
-            and labels.get("com.ec-intl.run") == run_id
+            and labels.get(RUN_LABEL) == run_id
             and labels.get("com.docker.compose.project.working_dir")
             == str(self.directory)
-            and labels.get("com.docker.compose.service") in ("ci-testing", "ci-linting")
+            and labels.get("com.docker.compose.service") in CI_SERVICES
         )
 
     def finish(self, ids, run_id):
@@ -184,6 +189,72 @@ class ComposeCleanup:
             (latest,) = json.loads(self.client.run("container", "inspect", uid))
             if latest == item and not self.client.run("diff", uid):
                 self.client.run("container", "rm", uid)
+
+    def profile(self, task, operation, run_id):
+        """Return the exit status for a CI profile, labeling its disposable service.
+
+        task names the profile, operation selects up or up-build, and run_id
+        identifies this invocation for the existing exit hook.
+        """
+        # 1. Preserve custom Compose files and the default file search order.
+        args = [
+            "docker",
+            "--context",
+            self.client.context,
+            "compose",
+            "--profile",
+            task,
+        ]
+        up = ["up"] + (["--build"] if operation == "up-build" else [])
+        files = os.getenv("COMPOSE_FILE")
+        if files:
+            sources = files.split(os.getenv("COMPOSE_PATH_SEPARATOR") or os.pathsep)
+        else:
+            sources = []
+            for suffix in ("", ".override"):
+                options = (
+                    self.directory / f"{base}{suffix}.{ext}"
+                    for base in ("compose", "docker-compose")
+                    for ext in ("yaml", "yml")
+                )
+                path = next((p for p in options if p.is_file()), None)
+                if path:
+                    sources.append(str(path))
+        if not sources or "-" in sources:
+            return subprocess.call(args + up)
+
+        # 2. Keep the private override outside the build context. Do not put
+        # rendered secrets on disk or replace an existing ownership label.
+        with tempfile.TemporaryDirectory() as folder:
+            overlay = Path(folder) / "run.json"
+            labels = {RUN_LABEL: run_id}
+            overlay.write_text(json.dumps({"services": {task: {"labels": labels}}}))
+            flags = [arg for path in sources + [str(overlay)] for arg in ("-f", path)]
+            config = ["config", "--format", "json"]
+            try:
+                original = json.loads(subprocess.check_output(args + config))
+                service = original["services"][task]
+                # 2.1 Avoid changing the configuration of a retained container.
+                if service.get("volumes") or self.client.run(
+                    "ps",
+                    "-aq",
+                    "--filter",
+                    f"label=com.docker.compose.project={original['name']}",
+                    "--filter",
+                    f"label=com.docker.compose.service={task}",
+                ):
+                    return subprocess.call(args + up)
+                existing = service.setdefault("labels", {})
+                if existing.get(RUN_LABEL, run_id) != run_id:
+                    return subprocess.call(args + up)
+                existing.update(labels)
+                candidate = json.loads(subprocess.check_output(args + flags + config))
+            except (KeyError, ValueError, subprocess.CalledProcessError):
+                # 3. Leave unsupported configurations to the original invocation.
+                return subprocess.call(args + up)
+            if original == candidate:
+                args.extend(flags)
+            return subprocess.call(args + up)
 
     def before(self):
         """Return the run token and engine snapshot, or None outside Desktop."""
@@ -218,6 +289,17 @@ class ComposeCleanup:
             baseline = self.before()
             if baseline:
                 print(baseline)
+        elif (
+            len(arguments) == 3
+            and arguments[0] == "profile"
+            and arguments[1] in CI_SERVICES
+            and arguments[2] in ("up", "up-build")
+        ):
+            sys.exit(
+                self.profile(
+                    arguments[1], arguments[2], os.environ["ECI_COMPOSE_RUN_ID"]
+                )
+            )
         elif len(arguments) == 2 and arguments[0] == "after":
             self.after(arguments[1])
         else:

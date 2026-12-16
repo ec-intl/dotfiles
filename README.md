@@ -76,10 +76,14 @@ after a task, including on failure. They keep backups, deployment and
 rollback images, ambiguous service images and images with multiple tags.
 Inventory and explicit cleanup tasks run without these hooks.
 
-To opt a disposable `ci-testing` or `ci-linting` service into cleanup, add
-the Compose label `com.ec-intl.run: "${ECI_COMPOSE_RUN_ID:-}"`. Only new,
-exited containers from this invocation with no mounts, restart policy or
-filesystem changes qualify. Logs go to `~/.local/state/dotfiles/compose/`.
+For standard `ci-testing`, `ci-linting` and `ci-docs` profiles, the helpers
+automatically mark the matching service for cleanup. No repository label is
+required. They use a temporary override only when it leaves the rest of the
+Compose configuration unchanged. Custom task handlers retain their own
+dispatch and can still use the existing run label.
+
+Only new, exited containers from this invocation with no mounts, restart
+policy or filesystem changes qualify. Logs go to `~/.local/state/dotfiles/compose/`.
 The helpers leave volumes, shared build cache and running workloads intact.
 
 A repository can list task names, one per line, in `.eci/compose-tasks` and
