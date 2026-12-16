@@ -70,6 +70,18 @@ Use `dcpu <task>` to perform a task and `dcpub <task>` to build and perform it.
 Existing Compose profiles, such as `dcpu production` and `dcpub ci-testing`,
 retain their behavior when no repository task is registered.
 
+On a Mac using the standard local Docker Desktop engine and Python 3,
+both commands remove unreferenced images older than six hours before and
+after a task, including on failure. They keep backups, deployment and
+rollback images, ambiguous service images and images with multiple tags.
+Inventory and explicit cleanup tasks run without these hooks.
+
+To opt a disposable `ci-testing` or `ci-linting` service into cleanup, add
+the Compose label `com.ec-intl.run: "${ECI_COMPOSE_RUN_ID:-}"`. Only new,
+exited containers from this invocation with no mounts, restart policy or
+filesystem changes qualify. Logs go to `~/.local/state/dotfiles/compose/`.
+The helpers leave volumes, shared build cache and running workloads intact.
+
 A repository can list task names, one per line, in `.eci/compose-tasks` and
 provide an executable `.eci/compose-task` handler. The helpers call that handler
 with the operation (`up`, `up-build`, `up-detached`, `build`, or `down`) and task
