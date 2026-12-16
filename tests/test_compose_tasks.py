@@ -33,6 +33,7 @@ class ComposeTasks(unittest.TestCase):
                 env = dict(
                     os.environ,
                     PATH=folder + os.pathsep + os.environ["PATH"],
+                    HOME=folder,
                     TASK_LOG=str(log),
                 )
 
