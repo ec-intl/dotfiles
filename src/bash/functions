@@ -247,15 +247,52 @@ _eci_compose() {
     printf 'Usage: dcpu <task-or-profile> (letters, digits, dots, hyphens, underscores)\n' >&2
     return 2
   fi
+  # 1. Reject incomplete registrations before starting any housekeeping.
+  local registered=no
   # Compose's all-profile selector is never a repository task name.
   if [[ "$task" != '*' && -f .eci/compose-tasks ]] && grep -Fxq -- "$task" .eci/compose-tasks; then
     if [[ ! -x .eci/compose-task ]]; then
       printf 'Registered task requires executable .eci/compose-task\n' >&2
       return 2
     fi
-    ./.eci/compose-task "$operation" "$task" "${@:3}"
+    registered=yes
+  fi
+
+  # 2. Keep inventory and explicit maintenance commands independent.
+  case "$operation:$task" in
+    up:release-health|up:expire-images|up:cleanup) ;;
+    up:*|up-build:*)
+      _eci_managed_compose "$registered" "$@"
+      return $?
+      ;;
+  esac
+  _eci_run_compose "$registered" "$@"
+}
+
+# Run one validated task in a subshell and return its original exit status.
+_eci_managed_compose() (
+  local helper="$HOME/dotfiles/src/bash/compose_cleanup.py" baseline
+  # 1. Older installations and non-Desktop hosts keep normal dispatch.
+  if [[ -f "$helper" && -z ${DOCKER_HOST:-} ]] && command -v python3 >/dev/null; then
+    baseline=$(python3 -I "$helper" before) || return $?
+    # 2. Keep traps local and preserve the task status even on failure.
+    if [[ -n "$baseline" ]]; then
+      export ECI_COMPOSE_RUN_ID="${baseline%%:*}"
+      trap 'python3 -I "$helper" after "$baseline" || echo "Docker cleanup incomplete" >&2' EXIT
+    fi
+  fi
+  _eci_run_compose "$@"
+)
+
+# Dispatch the registration flag, operation, task and optional arguments.
+_eci_run_compose() {
+  local registered="$1" operation="$2" task="$3"
+  # 1. Preserve repository arguments without interpreting them as shell code.
+  if [[ "$registered" == yes ]]; then
+    ./.eci/compose-task "$operation" "$task" "${@:4}"
     return $?
   fi
+  # 2. Otherwise retain standard Compose profile behavior.
   case "$operation" in
     up) docker compose --profile "$task" up ;;
     down) docker compose --profile "$task" down ;;
