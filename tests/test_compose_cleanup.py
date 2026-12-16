@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 SOURCE = Path(__file__).resolve().parents[1] / "src/bash"
 MODULE = runpy.run_path(str(SOURCE / "compose_cleanup.py"))
@@ -18,13 +18,20 @@ MODULE = runpy.run_path(str(SOURCE / "compose_cleanup.py"))
 class CleanupTests(unittest.TestCase):
     """Protect retention, ownership and dispatch boundaries."""
 
+    def setUp(self):
+        """Build an isolated cleanup object for each test."""
+        # 1. Inject a Docker double so no test can contact the real engine.
+        self.client = Mock(spec=MODULE["DockerDesktop"])
+        self.policy = MODULE["ImageRetention"]()
+        self.cleanup = MODULE["ComposeCleanup"](self.client, self.policy, Path.cwd())
+
     def test_retention(self):
         """Expire an old image only when it has no protected use."""
         # 1. Treat the policy boundary and container references as protected.
         now = datetime.now(timezone.utc)
-        cutoff = now - MODULE["RETENTION"]
+        cutoff = self.policy.cutoff(now)
         image = {"Id": "id", "Created": cutoff.isoformat(), "Config": {}}
-        eligible = MODULE["eligible"]
+        eligible = self.policy.eligible
         self.assertFalse(eligible(image, set(), cutoff))
         image["Created"] = (cutoff - MODULE["RETENTION"]).isoformat()
         self.assertTrue(eligible(image, set(), cutoff))
@@ -49,7 +56,7 @@ class CleanupTests(unittest.TestCase):
             "Config": {"Labels": labels},
             "HostConfig": {"RestartPolicy": {"Name": "no"}},
         }
-        check = MODULE["disposable"]
+        check = self.cleanup.disposable
         self.assertTrue(check(item, "own"))
         # 2. Preserve other invocations, mounted data and live processes.
         self.assertFalse(check(item, "other"))
@@ -59,22 +66,30 @@ class CleanupTests(unittest.TestCase):
     def test_engine_change(self):
         """Never apply a prior engine's baseline to a different engine."""
         # 1. Both a switched context and a replaced engine prevent removal.
-        cleanup = MODULE["cleanup"]
         for engine in (None, "replacement"):
-            runner = Mock()
-            with patch.dict(
-                cleanup.__globals__,
-                local_engine=Mock(return_value=engine),
-                docker=runner,
-            ):
-                cleanup("after", "run:" + json.dumps(["original", []]))
-            runner.assert_not_called()
+            self.client.local_engine.return_value = engine
+            self.cleanup.after("run:" + json.dumps(["original", []]))
+            self.client.run.assert_not_called()
+
+    def test_round_trip(self):
+        """Verify the same engine and the original IDs survive both phases."""
+        # 1. An existing container is already present before the task starts.
+        uid = "a" * 64
+        self.client.local_engine.return_value = "engine"
+        self.client.run.side_effect = ["", uid, uid, ""]
+        baseline = self.cleanup.before()
+        # 2. Preserve the pre-existing container and repeat expiry after exit.
+        self.cleanup.after(baseline)
+        calls = [call.args[:2] for call in self.client.run.call_args_list]
+        self.assertEqual(
+            calls, [("image", "ls"), ("ps", "-aq"), ("ps", "-aq"), ("image", "ls")]
+        )
 
     def test_image_references(self):
         """Check all container references before removing only the expired image."""
         # 1. Give both images the same age, with one held by a stopped task.
         created = datetime.now(timezone.utc) - 2 * MODULE["RETENTION"]
-        runner = Mock()
+        runner = self.client.run
 
         def response(*args):
             """Return Docker fixture output for the requested inventory operation."""
@@ -93,9 +108,7 @@ class CleanupTests(unittest.TestCase):
 
         runner.side_effect = response
         # 2. Confirm non-cascading removal and no additional Docker writes.
-        expire = MODULE["expire_images"]
-        with patch.dict(expire.__globals__, docker=runner):
-            expire()
+        self.cleanup.expire_images()
         removed = [call.args for call in runner.call_args_list if "rm" in call.args]
         self.assertEqual(removed, [("image", "rm", "--no-prune", "unused")])
 
