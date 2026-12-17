@@ -217,3 +217,29 @@ From a clean checkout, `config-server <name>` fast-forwards local production
 from origin and creates `config/<name>` there. For an existing configuration
 branch use `git switch config/<name>`. Registered tasks invoked through
 `dcpu` or `dcpub` receive any arguments after the task name verbatim.
+
+## Local operator service
+
+**Host** — Start the listener once from any directory. Keep the terminal open.
+
+```sh
+dcpu operator start
+```
+
+Startup launches no jobs. Ctrl-C stops the listener. Remote jobs continue
+until completion or their original deadline.
+
+**Operator** — From a separate authorized session, run
+`dcpu operator VERB IDENTITY APPLICATION JOB`. Reuse the listener for later jobs.
+
+| Verb | When to use it |
+| --- | --- |
+| `check` | Preview the job without launching it. |
+| `submit` | Submit an approved job once. Check status to confirm startup. |
+| `status` | Check progress, especially after a timeout. |
+| `result` | Download permitted files and verify their SHA-256 hashes. |
+| `recover` | Resume a reconciled job with its original UUID, digest and deadline. |
+
+Never delete a claim or resubmit an uncertain job.
+
+[Operator setup and provider requirements](src/bash/operator.md)
