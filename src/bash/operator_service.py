@@ -7,7 +7,9 @@ import json
 import os
 import re
 import secrets
+import selectors
 import shutil
+import signal
 import socket
 import socketserver
 import stat
@@ -27,6 +29,31 @@ VERBS = ("check", "submit", "status", "result", "recover")
 LIMIT = 65536
 CHUNK = 1024 * 1024
 AUTH_TIMEOUT = 600
+REQUEST_TIMEOUT = 10
+REQUEST_LIMIT = 4096
+
+
+class Response:
+    """Encode replies within the client's line-length limit."""
+
+    @staticmethod
+    def encode(value):
+        """Return a UTF-8 JSON line that fits the protocol limit.
+
+        :param dict value: The protocol response with authorization and result fields.
+        :returns: The complete UTF-8 response line, including its final newline.
+        :rtype: bytes
+        :raises ValueError: The encoded response exceeds the protocol limit.
+        :raises TypeError: A response field cannot be encoded as JSON.
+        """
+        # 1. Encode Unicode directly and count the complete packet in bytes.
+        packet = (
+            json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+            + b"\n"
+        )
+        if len(packet) > LIMIT:
+            raise ValueError("Oversized response")
+        return packet
 
 
 class Installation:
@@ -252,6 +279,7 @@ class Provider:
         # 1. Read the configured script or zipapp and compare its SHA-256 with the policy.
         self.root = installation.root
         self.request = request
+        self.grant = provider
         app = request.app
         suffix = ".pyz" if provider.get("format") == "zipapp" else ".py"
         self.code = installation.private(self.root / (app + suffix)).read_bytes()
@@ -284,89 +312,118 @@ class Provider:
         :raises subprocess.SubprocessError: The provider exits unsuccessfully or times out.
         :raises OSError: The host cannot stage or start the provider.
         """
-        # 1. Write the verified bytes to a temporary file and run Python in isolated mode.
-        with tempfile.TemporaryFile(
-            dir=self.root
-        ) as output, tempfile.TemporaryDirectory(dir=self.root) as directory:
+        # 1. Set one monotonic deadline, then stage the verified provider bytes.
+        deadline = time.monotonic() + timeout
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
             program = Path(directory) / "provider"
             program.write_bytes(self.code)
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(program),
-                    verb,
-                    self.request.actor,
-                    self.request.name,
-                    json.dumps(record, separators=(",", ":")),
-                ],
+            command = [
+                sys.executable,
+                "-I",
+                str(program),
+                verb,
+                self.request.actor,
+                self.request.name,
+                json.dumps(record, separators=(",", ":")),
+            ]
+            # 2. Deny an expired launch and start Python in its own session.
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(command, timeout)
+            with subprocess.Popen(
+                command,
                 cwd=self.root,
                 env=self.env,
                 stdin=subprocess.DEVNULL,
-                timeout=timeout,
                 pass_fds=(worker.fileno(),) if worker else (),
-                stdout=output,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                check=True,
-            )
-            # 2. Reject output larger than half the response limit before decoding the JSON.
-            if output.tell() > LIMIT // 2:
-                raise ValueError("Oversized response")
-            output.seek(0)
-            return json.load(output)
+                start_new_session=True,
+            ) as process:
+                return self._read_response(process, deadline, timeout)
+
+    @staticmethod
+    def _read_response(process, deadline, timeout):
+        """Read bounded stdout and stop the entire provider group on failure.
+
+        :param subprocess.Popen process: The running provider and its dedicated process group.
+        :param float deadline: The monotonic deadline for reading and exit, in seconds.
+        :param int or float timeout: The original time budget in seconds, for timeout errors.
+        :returns: The decoded JSON response from the provider.
+        :rtype: object
+        :raises ValueError: The output exceeds the byte limit or contains invalid JSON.
+        :raises subprocess.SubprocessError: The provider fails or exceeds the deadline.
+        :raises OSError: The output pipe or process group operation fails.
+        """
+        # 1. Prepare the bounded output buffer and obtain the standard-output pipe.
+        output = bytearray()
+        response_limit = LIMIT // 2
+        pipe = process.stdout
+        assert pipe is not None
+
+        try:
+            # 2. Wait for readable output and buffer at most one byte beyond the limit.
+            with selectors.DefaultSelector() as selector:
+                selector.register(pipe, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise subprocess.TimeoutExpired(process.args, timeout)
+                    block = os.read(pipe.fileno(), response_limit - len(output) + 1)
+                    if not block:
+                        break
+                    output.extend(block)
+                    if len(output) > response_limit:
+                        raise ValueError("Oversized provider response")
+            # 3. Reap the process within the same deadline.
+            status = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            # 3.1 Send SIGKILL to the group, including descendants that inherited the pipe.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+        # 4. Decode the complete reply only after a successful exit.
+        if status:
+            raise subprocess.CalledProcessError(status, process.args)
+        return json.loads(output)
 
 
 class JobRegistry:
-    """Share worker ownership only among requests to this listener."""
+    """Acquire and hand off durable job locks."""
 
     def __init__(self, installation, clock):
-        """Create an empty registry using a callable clock in epoch seconds.
+        """Store the installation and clock shared by this account's jobs.
 
         :param Installation installation: The installation that checks the host account's
             private files.
-        :param collections.abc.Callable clock: The clock returning seconds since the Unix
-            epoch.
+        :param collections.abc.Callable[[], float] clock: The clock returning seconds since
+            the Unix epoch.
         :returns: None.
         :rtype: None
         """
-        # 1. Create a mutex and an empty set of active job keys for this listener.
+        # 1. Store the filesystem boundary and the clock used to reserve jobs.
         self.installation = installation
         self.clock = clock
-        self.lock = threading.Lock()
-        self.active = set()
 
     def start(self, job, plan):
-        """Return acceptance after reserving a job or release the lock on failure.
+        """Reserve a job under its exclusive lock and hand it to a detached supervisor.
 
-        Transfer the lock to the worker on success. A failed start releases the lock
-        but retains any durable claim.
-
-        :param Job job: The job to reserve and hand to the worker thread.
-        :param dict plan: The provider authorization containing minutes and the plan digest.
-        :returns: The local acceptance receipt after the thread starts. Completion requires a status
-            check.
+        :param Job job: The job that owns the lock, claim and state paths.
+        :param dict plan: The provider authorization with minutes and the plan digest.
+        :returns: The local acceptance receipt after the supervisor starts.
         :rtype: dict
-        :raises PermissionError: The job is active or recovery is invalid.
-        :raises OSError: The lock or durable reservation fails.
-        :raises RuntimeError: The worker thread cannot start.
+        :raises PermissionError: A worker owns the lock or recovery is invalid.
+        :raises OSError: The lock, durable reservation or process start fails.
         """
-        # 1. Check the active set under the mutex and request a nonblocking file lock.
-        with self.lock:
-            if job.key in self.active:
-                raise PermissionError("Active")
-            worker = job.claim.with_suffix(".lock").open("a")
+        # 1. Hold the exclusive lock through reservation and supervisor startup.
+        with job.lock_path.open("a") as worker:
             try:
                 fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                job.reserve(plan)
-                # 2. Add the job key to the active set and pass the open lock to the worker.
-                self.active.add(job.key)
-                threading.Thread(
-                    target=job.execute, args=(worker,), daemon=True
-                ).start()
-            except Exception:
-                self.active.discard(job.key)
-                worker.close()
-                raise
+            except BlockingIOError as exc:
+                raise PermissionError("Active") from exc
+            job.reserve(plan)
+            job.start_supervisor(worker)
         return {"state": "accepted"}
 
 
@@ -393,6 +450,7 @@ class Job:
         storage = registry.installation
         self.claim = storage.root / (".".join(self.key) + ".claim")
         self.state = self.claim.with_suffix(".state")
+        self.lock_path = self.claim.with_suffix(".lock")
         self.record = None
         if self.claim.exists():
             self.record = json.loads(storage.private(self.claim).read_text())
@@ -418,16 +476,8 @@ class Job:
                 "run": str(uuid.uuid4()),
                 "deadline": self.registry.clock() + plan["minutes"] * 60,
             }
-            with self.claim.open("x") as stream:
-                json.dump(self.record, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-            # 1.1 Call fsync on the parent directory after flushing the new claim file.
-            directory = os.open(self.claim.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            # 1.1 Flush a private file, then publish it without replacing a prior claim.
+            self._write_record(self.claim, json.dumps(self.record), exclusive=True)
         elif (
             not self.record
             or self.record["plan"] != plan
@@ -437,51 +487,112 @@ class Job:
         # 2. Reject a finished job and mark any other reservation for reconciliation.
         if self.state.exists() and self.state.read_text() == "finished":
             raise PermissionError("Completed")
-        self.state.write_text("reconcile")
+        self._write_record(self.state, "reconcile")
 
-    def execute(self, worker):
-        """Hold the worker lock until the provider exits and persist its recovery status.
+    @staticmethod
+    def _write_record(path, value, *, exclusive=False):
+        """Synchronize a private record and publish it under its final name.
 
-        Run only for the remaining time. A timeout, invalid response or I/O failure
-        leaves the job subject to reconciliation. Always release its in-memory
-        registration.
-
-        :param typing.TextIO worker: The open file object holding the exclusive job lock. This
-            method closes it.
+        :param pathlib.Path path: The destination in the private operator directory.
+        :param str value: The complete text to store.
+        :param bool exclusive: Publish the record only when the destination is absent.
         :returns: None.
         :rtype: None
+        :raises OSError: Staging, publication or synchronization fails.
         """
-        # 1. Pass the lock and the remaining seconds to the provider before the deadline.
-        outcome = "reconcile"
+        # 1. Flush the complete record in the destination directory.
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            candidate = Path(staging) / "record"
+            with candidate.open("x") as stream:
+                stream.write(value)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # 2. Link an exclusive claim or replace a mutable state record.
+            if exclusive:
+                os.link(candidate, path)
+            else:
+                candidate.replace(path)
+        # 3. Flush the directory entry before returning to the caller.
+        directory = os.open(path.parent, os.O_RDONLY)
         try:
-            with worker:
-                remaining = self.record["deadline"] - self.registry.clock()
-                if remaining > 0:
-                    self.provider.invoke(self.verb, remaining, self.record, worker)
-                    outcome = "finished"
-                self.state.write_text(outcome)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            # 1.1 Leave the reconciliation marker in place if execution or the state write fails.
-            pass
+            os.fsync(directory)
         finally:
-            # 2. Remove the key from the active set under the registry mutex.
-            with self.registry.lock:
-                self.registry.active.discard(self.key)
+            os.close(directory)
+
+    def start_supervisor(self, worker):
+        """Start a detached supervisor with the approved grant and an inherited lock.
+
+        :param typing.TextIO worker: The open file object holding the exclusive job lock.
+        :returns: None after transferring the lock to the supervisor.
+        :rtype: None
+        :raises OSError: The host cannot stage the arguments or start the supervisor.
+        """
+        # 1. Stage the validated arguments in a private, already open descriptor.
+        with tempfile.TemporaryFile(dir=self.claim.parent) as arguments:
+            arguments.write(
+                json.dumps([self.provider.request.fields, self.provider.grant]).encode()
+            )
+            arguments.seek(0)
+            # 2. Start the supervisor in another session and pass it the locked descriptor.
+            process = subprocess.Popen(
+                [sys.executable, "-I", __file__, "--supervise", str(worker.fileno())],
+                env=self.provider.env,
+                stdin=arguments,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(worker.fileno(),),
+                start_new_session=True,
+            )
+        # 3. Reap the process while the listener lives. The supervisor owns the job itself.
+        try:
+            threading.Thread(target=process.wait, daemon=True).start()
+        except RuntimeError:
+            # 3.1 Keep the accepted job running if the listener cannot start a reaper thread.
+            pass
+
+    @classmethod
+    def supervise(cls, descriptor, arguments):
+        """Reload the approved provider and supervise its process independently.
+
+        :param int descriptor: The inherited numeric file descriptor for the locked job.
+        :param typing.BinaryIO arguments: The open private file object with the signed request
+            fields and approved provider grant.
+        :returns: None after the provider exits or the claim requires reconciliation.
+        :rtype: None
+        """
+        # 1. Recover the original grant and verify that the descriptor belongs to its job.
+        try:
+            with os.fdopen(descriptor, "a") as worker:
+                fields, grant = json.load(arguments)
+                request = SignedRequest(fields)
+                installation = Installation(Path.home())
+                provider = Provider(installation, request, grant, os.environ)
+                job = cls(JobRegistry(installation, time.time), request, provider)
+                if not os.path.samestat(os.fstat(descriptor), job.lock_path.stat()):
+                    raise PermissionError("Invalid worker lock")
+                # 2. Run only while the saved claim gives the provider time to execute.
+                remaining = job.record["deadline"] - time.time()
+                if remaining > 0:
+                    provider.invoke(job.verb, remaining, job.record, worker)
+                    job._write_record(job.state, "finished")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            # 2.1 Leave the reconciliation marker if validation, execution or publication fails.
+            return
 
     def _phase(self):
-        """Return the listener's current phase without assuming a lost worker finished.
+        """Report whether any listener's supervisor still owns the job lock.
 
         :returns: The active phase, saved checkpoint or reconciliation status.
         :rtype: str
-        :raises OSError: The host cannot read an existing checkpoint.
+        :raises OSError: The lock or checkpoint is inaccessible.
         """
-        # 1. Check the active set before reading the saved phase or returning reconcile.
-        with self.registry.lock:
-            if self.key in self.registry.active:
+        # 1. Check the durable lock before reading the saved phase.
+        with self.lock_path.open("a") as candidate:
+            try:
+                fcntl.flock(candidate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
                 return "active"
-            if self.state.exists():
-                return self.state.read_text()
-            return "reconcile"
+            return self.state.read_text() if self.state.exists() else "reconcile"
 
     def dispatch(self):
         """Return a provider response or schedule one authorized worker. Reject malformed plans.
@@ -530,10 +641,7 @@ class Artifacts:
         self.root = root
 
     def send(self, stream, job, result):
-        """Send only individually authorized regular files from the claimed run.
-
-        Write the manifest first, then the file contents in manifest order. The
-        receiving client verifies the hashes.
+        """Verify private artifact snapshots before writing any response bytes.
 
         :param typing.BinaryIO stream: The caller's binary output stream for this connection.
         :param Job job: The claimed job that owns the run directory.
@@ -545,31 +653,63 @@ class Artifacts:
         :raises ValueError: The manifest exceeds the protocol limit.
         :raises OSError: An artifact or transport operation fails.
         """
-        # 1. Check the run path, then collect the size and digest of each regular file.
-        manifest = {}
-        paths = {}
-        root = self.root / job.key[0] / "runs" / job.record["run"]
+        # 1. Resolve the verified account directory before checking the claimed run path.
+        base = self.root.resolve(strict=True)
+        root = base / job.key[0] / "runs" / job.record["run"]
         if root.resolve(strict=True) != root:
             raise PermissionError("Unsafe artifact root")
-        for name, digest in result["artifacts"].items():
-            if not re.fullmatch(
-                r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", name
-            ) or not re.fullmatch(r"[a-f0-9]{64}", digest):
-                raise PermissionError("Invalid artifact")
-            path = root / name
-            info = path.lstat()
+        # 2. Copy the approved file bytes into private snapshots before sending the manifest.
+        with tempfile.TemporaryDirectory(dir=base) as directory:
+            staging = Path(directory)
+            manifest = {}
+            for name, digest in result["artifacts"].items():
+                if not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", name
+                ) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                    raise PermissionError("Invalid artifact")
+                size = self._snapshot(root / name, staging / name, digest)
+                manifest[name] = [size, digest]
+            # 3. Stream only the verified snapshots, in manifest order.
+            stream.write(
+                Response.encode({"ok": True, "data": result, "files": manifest})
+            )
+            for name in manifest:
+                with (staging / name).open("rb") as source:
+                    shutil.copyfileobj(source, stream, CHUNK)
+
+    @staticmethod
+    def _snapshot(path, target, expected):
+        """Copy a regular unshared file and verify the copied bytes against the approved hash.
+
+        :param pathlib.Path path: The artifact path in the claimed run directory.
+        :param pathlib.Path target: The new snapshot path in the private staging directory.
+        :param str expected: The approved lowercase SHA-256 digest.
+        :returns: The size of the verified snapshot in bytes.
+        :rtype: int
+        :raises PermissionError: The file is linked, irregular, changed or has the wrong digest.
+        :raises OSError: The source or snapshot cannot be opened, read or written.
+        """
+        # 1. Open without following a link or blocking on a substituted special file.
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            info = os.fstat(source.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise PermissionError("Unsafe artifact")
-            manifest[name] = [info.st_size, digest]
-            paths[name] = path
-        # 2. Write the JSON manifest and stream the files in the same order.
-        packet = json.dumps({"ok": True, "data": result, "files": manifest}).encode()
-        if len(packet) >= LIMIT:
-            raise ValueError("Oversized manifest")
-        stream.write(packet + b"\n")
-        for path in paths.values():
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
-                shutil.copyfileobj(source, stream, CHUNK)
+            # 2. Copy and hash only the recorded byte count.
+            remaining = info.st_size
+            digest = hashlib.sha256()
+            with target.open("xb") as snapshot:
+                while remaining:
+                    data = source.read(min(remaining, CHUNK))
+                    if not data:
+                        raise PermissionError("Incomplete artifact")
+                    snapshot.write(data)
+                    digest.update(data)
+                    remaining -= len(data)
+            # 3. Reject an extended or unapproved artifact before sending its snapshot.
+            if source.read(1) or digest.hexdigest() != expected:
+                raise PermissionError("Artifact changed")
+        return info.st_size
 
     def receive(self, stream, manifest):
         """Verify every byte before exposing a fresh, private result directory.
@@ -723,6 +863,38 @@ class Operator:
         self.jobs = JobRegistry(self.installation, clock)
         self.artifacts = Artifacts(self.root)
 
+    @staticmethod
+    def _read_request(reader, connection):
+        """Read a bounded request line within one deadline for the entire message.
+
+        :param typing.BinaryIO reader: The caller's buffered input stream.
+        :param socket.socket connection: The Unix socket that supplies the bytes.
+        :returns: The request fields and signature decoded from one JSON line.
+        :rtype: object
+        :raises TimeoutError: The request exceeds the total time allowed.
+        :raises ValueError: The message is incomplete, oversized or invalid JSON.
+        :raises OSError: The connection fails while receiving bytes.
+        """
+        # 1. Recalculate the remaining time before each buffered read.
+        deadline = time.monotonic() + REQUEST_TIMEOUT
+        packet = bytearray()
+        while len(packet) < REQUEST_LIMIT:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Request deadline")
+            connection.settimeout(remaining)
+            data = reader.read1(REQUEST_LIMIT - len(packet))
+            if not data:
+                break
+            packet.extend(data)
+            # 2. Decode only a complete message received within the original time budget.
+            if b"\n" in data:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Request deadline")
+                connection.settimeout(REQUEST_TIMEOUT)
+                return json.loads(packet)
+        raise ValueError("Incomplete or oversized request")
+
     def handle(self, reader, writer, connection):
         """Write one challenged response to the connection, redacting all denials.
 
@@ -738,11 +910,11 @@ class Operator:
         :raises OSError: The challenge or final response cannot reach the peer.
         """
         # 1. Write a random challenge and read one length-limited JSON line.
-        connection.settimeout(10)
+        connection.settimeout(REQUEST_TIMEOUT)
         nonce = secrets.token_hex(32)
         writer.write(nonce.encode() + b"\n")
         try:
-            request, signature = json.loads(reader.readline(4096))
+            request, signature = self._read_request(reader, connection)
             # 2. Verify the signature and grant before loading the provider and claim.
             signed = SignedRequest(request)
             grant = signed.authenticate(
@@ -759,7 +931,7 @@ class Operator:
                 connection.settimeout(120)
                 self.artifacts.send(writer, job, result)
                 return
-            response = {"ok": True, "data": result}
+            response = Response.encode({"ok": True, "data": result})
         except (
             ValueError,
             TypeError,
@@ -769,8 +941,9 @@ class Operator:
             subprocess.SubprocessError,
         ):
             # 3. Replace the exception details with a single false status flag.
-            response = {"ok": False}
-        writer.write(json.dumps(response).encode() + b"\n")
+            connection.settimeout(REQUEST_TIMEOUT)
+            response = Response.encode({"ok": False})
+        writer.write(response)
 
     def serve(self):
         """Own a single private socket. Never start work on startup or restart.
@@ -877,4 +1050,7 @@ class Operator:
 
 
 if __name__ == "__main__":
-    Operator(Path.home()).run(sys.argv[1:])
+    if len(sys.argv) == 3 and sys.argv[1] == "--supervise":
+        Job.supervise(int(sys.argv[2]), sys.stdin.buffer)
+    else:
+        Operator(Path.home()).run(sys.argv[1:])

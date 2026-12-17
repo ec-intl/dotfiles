@@ -53,7 +53,8 @@ class InstalledDistribution:
             Git origin.
         :returns: None.
         :rtype: None
-        :raises subprocess.CalledProcessError: A distribution or install command failed.
+        :raises subprocess.CalledProcessError: Git cannot create or clone the fixture distribution.
+        :raises RuntimeError: The installer failed and supplied a diagnostic.
         :raises OSError: The fixture cannot copy the manifest or launch an installer.
         """
         # 1. Copy the files and directories listed in the release manifest.
@@ -103,13 +104,17 @@ class InstalledDistribution:
         self.shells = [shell for shell in ("bash", "zsh") if shutil.which(shell)]
         for shell in self.shells:
             (self.home / ("." + shell + "rc")).touch()
-            subprocess.run(
+            result = subprocess.run(
                 ["bash", "install", shell],
                 cwd=self.home / "dotfiles",
                 env=env,
-                check=True,
                 capture_output=True,
+                text=True,
             )
+            if result.returncode:
+                raise RuntimeError(
+                    f"The {shell} fixture installation failed:\n{result.stdout}\n{result.stderr}"
+                )
 
     def provision(self, home):
         """Give each test identity an independent copy of the clean installation.
@@ -134,7 +139,8 @@ class Fixture(unittest.TestCase):
 
         :returns: None.
         :rtype: None
-        :raises subprocess.CalledProcessError: The disposable distribution fails to install.
+        :raises subprocess.CalledProcessError: Git cannot prepare the fixture distribution.
+        :raises RuntimeError: The disposable distribution fails to install.
         """
         # 1. Share one installed distribution across the class and register its cleanup.
         temp = tempfile.TemporaryDirectory()
@@ -406,6 +412,42 @@ class InstalledOperator(Fixture):
         super().setUp()
         self.start()
 
+    def test_listener_interrupt_leaves_supervisor_running(self):
+        """Interrupt the listener while the authorized provider waits for a fixture signal.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: The provider fails to finish after the listener exits.
+        :raises OSError: The fixture cannot publish the signal or inspect completion.
+        """
+        # 1. Make the provider wait after writing the run receipt and before producing results.
+        code = PROVIDER.replace(
+            b"    Path(name + '.data').write_text('permitted')",
+            b"    while not Path('resume').exists(): time.sleep(0.02)\n"
+            b"    Path(name + '.data').write_text('permitted')",
+        )
+        self.write(self.folder / "demo.py", code)
+        self.policy["providers"]["demo"]["sha256"] = hashlib.sha256(code).hexdigest()
+        self.publish()
+        self.call("alice", "submit", "alice-one")
+        started = self.folder / "alice-one.runs"
+        state = self.folder / "demo.alice-one.state"
+        # 2. Stop the listener's process group only after the provider starts.
+        for _ in range(60):
+            if started.exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue(started.is_file())
+        self.stop(self.server)
+        (self.folder / "resume").touch()
+        # 3. Read the supervisor's durable completion and the provider's result after shutdown.
+        for _ in range(60):
+            if state.read_text() == "finished":
+                break
+            time.sleep(0.05)
+        self.assertEqual(state.read_text(), "finished")
+        self.assertEqual((self.folder / "alice-one.data").read_text(), "permitted")
+
     def test_replay(self):
         """Resend a valid signature against an independent challenge.
 
@@ -519,8 +561,10 @@ class OfflineOperator(Fixture):
             return (json.dumps([request, proof]).encode() + b"\n")[:limit]
 
         # 2. Pass the mock reader to the handler and return the decoded response and proof.
-        reader.readline.side_effect = reply
-        self.operator.handle(reader, wire, Mock())
+        reader.read1.side_effect = reply
+        executable = self.homes["host"] / ".local/share/dcpu/operator/bin/python"
+        with patch.object(sys, "executable", str(executable)):
+            self.operator.handle(reader, wire, Mock())
         return json.loads(wire.getvalue().splitlines()[1]), proof
 
     def call(self, actor, verb, job, success=True):
@@ -575,7 +619,11 @@ class OfflineOperator(Fixture):
             "# local preference\n# Dotfile installation start\n"
             "# old\n# Dotfile installation end\n"
         )
-        rc.write_text(old)
+        target = home / "preferences"
+        rc.rename(target)
+        target.write_text(old)
+        target.chmod(0o640)
+        rc.symlink_to(target)
         env = {
             "HOME": str(home),
             "PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin",
@@ -589,19 +637,82 @@ class OfflineOperator(Fixture):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(rc.read_text(), old)
-        # 2. Restore the isolated runtime and run the update twice.
+        # 2. Supply the isolated runtime and interrupt replacement of the startup file.
         if runtime.exists():
             shutil.rmtree(runtime)
         runtime.symlink_to(self.distribution.home / ".local", target_is_directory=True)
+        tools = home / "tools"
+        tools.mkdir()
+        failed_move = tools / "mv"
+        failed_move.write_text("#!/bin/sh\nexit 1\n")
+        failed_move.chmod(0o700)
+        failed = subprocess.run(
+            command,
+            cwd=home / "dotfiles",
+            env={**env, "PATH": str(tools) + ":" + env["PATH"]},
+            capture_output=True,
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(target.read_text(), old)
+        self.assertFalse(list(home.glob("preferences.????????")))
+        # 3. Update the file twice and preserve the link and access mode.
         for _ in range(2):
+            previous_inode = target.stat().st_ino
             result = subprocess.run(
                 command, cwd=home / "dotfiles", env=env, capture_output=True
             )
+            self.assertTrue(rc.is_symlink())
+            self.assertNotEqual(target.stat().st_ino, previous_inode)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o640)
             self.assertEqual(result.returncode, 0, result.stderr)
             updated = rc.read_text()
             self.assertTrue(updated.startswith("# local preference\n"))
             self.assertEqual(updated.count("# Dotfile installation start"), 1)
             self.assertIn("print_utilities.sh", updated)
+
+    def test_runtime_repair(self):
+        """Recover a broken virtual-environment interpreter using installed packages.
+
+        :returns: None after checking the repaired interpreter and helper output.
+        :rtype: None
+        :raises AssertionError: If the installer cannot recover a broken link.
+        :raises OSError: If the fixture cannot replace its interpreter or start the installer.
+        """
+        # 1. Give Alice an independent runtime whose interpreter points to a removed base.
+        home = self.homes["alice"]
+        local = home / ".local"
+        local.unlink()
+        runtime = local / "share/dcpu/operator"
+        (runtime / "bin").mkdir(parents=True)
+        (runtime / "bin/python").symlink_to(home / "removed-python")
+        (runtime / "bin/python3").symlink_to(home / "removed-python")
+        env = {
+            "HOME": str(home),
+            "PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        if "PIP_FIND_LINKS" in os.environ:
+            env.update(PIP_FIND_LINKS=os.environ["PIP_FIND_LINKS"], PIP_NO_INDEX="1")
+        # 2. Load the helpers before repair and print the exact message through the fallback.
+        result = subprocess.run(
+            ["bash", "-c", '. ./src/bash/functions; imsg "$1"', "test", "booting"],
+            cwd=home / "dotfiles",
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(result.stdout, "booting\n")
+        repaired = subprocess.run(
+            ["bash", "update", "bash"],
+            cwd=home / "dotfiles",
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        self.assertIn("INFORMATION", repaired.stdout)
 
     def test_installed_messages(self):
         """Check the shell helpers outside the checkout with an isolated home.
@@ -620,7 +731,7 @@ class OfflineOperator(Fixture):
                     [
                         shell,
                         "-c",
-                        '. "$1" >/dev/null; imsg "$2"; nmsg "done"',
+                        '. "$1" >/dev/null; imsg "$2"; nmsg info; nmsg ok; nmsg fail; nmsg warn',
                         "test",
                         str(home / ("." + shell + "rc")),
                         "--$(touch intercepted)",
@@ -633,7 +744,13 @@ class OfflineOperator(Fixture):
                 )
                 self.assertIn("INFORMATION", result.stdout)
                 self.assertIn("--$(touch intercepted)", result.stdout)
-                self.assertIn("NOTICE", result.stdout)
+                for text in ("info", "ok", "fail", "warn"):
+                    self.assertTrue(
+                        any(
+                            "NOTICE" in line and text in line
+                            for line in result.stdout.splitlines()
+                        )
+                    )
                 self.assertFalse((self.cwd / "intercepted").exists())
 
     def test_installed_dispatch(self):
@@ -661,9 +778,8 @@ class OfflineOperator(Fixture):
         :rtype: None
         :raises AssertionError: A failed start loses the claim or permits late recovery.
         """
-        # 1. Raise an error at thread startup and inspect the surviving claim.
-        api = self.api
-        with patch.object(api.threading.Thread, "start", side_effect=OSError):
+        # 1. Raise an error before the supervisor starts and inspect the surviving claim.
+        with patch.object(self.api.Job, "start_supervisor", side_effect=OSError):
             self.call("alice", "submit", "alice-interrupted", False)
         self.call("alice", "submit", "alice-interrupted", False)
         self.wait("alice", "alice-interrupted", "reconcile")
@@ -694,27 +810,144 @@ class OfflineOperator(Fixture):
         self.call("alice", "status", "alice-one")
 
     def test_independent_registries(self):
-        """A restarted listener sees durable claims and owns none of the old workers.
+        """Read the same active job lock from listeners created before and after submission.
 
         :returns: None.
         :rtype: None
-        :raises AssertionError: A fresh registry inherits active ownership or permits a
-            duplicate.
+        :raises AssertionError: Another registry loses the active state or permits a duplicate.
+        :raises OSError: The fixture cannot retain the simulated supervisor lock.
         """
-        # 1. Replace the worker thread with a mock and read the accepted job's phase.
-        with patch.object(self.api.threading, "Thread") as thread:
-            self.call("alice", "submit", "alice-pending")
-            worker = thread.call_args.kwargs["args"][0]
-            self.addCleanup(worker.close)
-        self.assertEqual(
-            self.call("alice", "status", "alice-pending")["execution"], "active"
+        # 1. Duplicate the inherited descriptor to keep the lock as a real supervisor would.
+        api = self.api
+        request = api.SignedRequest(["submit", "alice", "demo", "alice-pending"])
+        provider = api.Provider(
+            self.operator.installation, request, self.policy["providers"]["demo"], {}
         )
-        # 2. Load the same claim in another operator instance and check its recovery phase.
-        self.operator = self.api.Operator(self.homes["host"])
+        job = api.Job(self.operator.jobs, request, provider)
+        plan = provider.invoke("authorize-submit", 2, None)
+        with job.lock_path.open("a") as worker:
+            api.fcntl.flock(worker, api.fcntl.LOCK_EX | api.fcntl.LOCK_NB)
+            job.reserve(plan)
+            # 2. Read the active phase and reject duplicate submission in another listener.
+            self.operator = api.Operator(self.homes["host"])
+            pending = self.call("alice", "status", "alice-pending")
+            self.assertEqual(pending["execution"], "active")
+            self.call("alice", "submit", "alice-pending", False)
         self.assertEqual(
             self.call("alice", "status", "alice-pending")["execution"], "reconcile"
         )
-        self.call("alice", "submit", "alice-pending", False)
+
+    def test_claim_publication_is_atomic(self):
+        """Fault claim publication before linkage, then verify exclusivity and intact data.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: A failed write leaks a claim or a second writer replaces one.
+        :raises OSError: The fixture cannot read the claim.
+        """
+        # 1. Inject a failed publication and check that only the completed record can appear.
+        api = self.api
+        claim = self.folder / "demo.job.claim"
+        with patch.object(api.os, "link", side_effect=OSError("no publication")):
+            with self.assertRaises(OSError):
+                api.Job._write_record(claim, '{"run":"first"}', exclusive=True)
+        self.assertFalse(claim.exists())
+        # 2. Publish a complete claim and check that a second claim cannot replace it.
+        api.Job._write_record(claim, '{"run":"first"}', exclusive=True)
+        with self.assertRaises(FileExistsError):
+            api.Job._write_record(claim, '{"run":"other"}', exclusive=True)
+        self.assertEqual(json.loads(claim.read_text()), {"run": "first"})
+
+    def test_wire_size_and_request_deadline(self):
+        """Check multibyte response sizing and a total deadline across request reads.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: The protocol escapes Unicode, omits the newline from its byte
+            count or reads beyond the original deadline.
+        """
+        # 1. Encode valid multibyte text and reject a packet exceeding the bound by one byte.
+        api = self.api
+        data = {"data": "é" * 10000}
+        packet = api.Response.encode(data)
+        self.assertLess(len(packet), api.LIMIT)
+        self.assertEqual(json.loads(packet), data)
+        self.assertIn("é".encode(), packet)
+        overhead = len(api.Response.encode({"data": ""}))
+        at_limit = "a" * (api.LIMIT - overhead)
+        self.assertEqual(len(api.Response.encode({"data": at_limit})), api.LIMIT)
+        with self.assertRaises(ValueError):
+            api.Response.encode({"data": at_limit + "a"})
+        # 2. Return one byte before the deadline, then advance the clock past it.
+        reader = Mock()
+        reader.read1.side_effect = [b"[", b"]\n"]
+        connection = Mock()
+        with patch.object(
+            api.time, "monotonic", side_effect=[0, 1, api.REQUEST_TIMEOUT + 1]
+        ):
+            with self.assertRaises(TimeoutError):
+                api.Operator._read_request(reader, connection)
+        reader.read1.assert_called_once()
+
+    def test_provider_bounds_output_and_terminates_descendants(self):
+        """Stop a verbose provider and a timed-out provider with a child in its group.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: The output limit stalls or an expired provider leaves a child.
+        :raises OSError: The test cannot write the provider or open the child's lock.
+        """
+        # 1. Prepare a verbose provider whose output exceeds the bound before it would exit.
+        api = self.api
+        request = api.SignedRequest(["check", "alice", "demo", "alice-one"])
+        path = self.folder / "demo.py"
+        code = (
+            b"import os, time\n"
+            + f"os.write(1, b'x' * {api.LIMIT // 2 + 1})\n".encode()
+            + b"time.sleep(30)\n"
+        )
+        self.write(path, code)
+        provider = api.Provider(
+            self.operator.installation,
+            request,
+            {"sha256": hashlib.sha256(code).hexdigest()},
+            {},
+        )
+        with self.assertRaisesRegex(ValueError, "Oversized provider response"):
+            provider.invoke("check", 3, None)
+        # 2. Hold a second lock in the descendant until the provider's group gets a signal.
+        code = b"""import subprocess, sys, time
+child = '''
+import fcntl, time
+from pathlib import Path
+with open("child.lock", "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    Path("child.started").touch()
+    time.sleep(30)
+'''
+subprocess.Popen([sys.executable, "-c", child])
+time.sleep(30)
+"""
+        self.write(path, code)
+        provider = api.Provider(
+            self.operator.installation,
+            request,
+            {"sha256": hashlib.sha256(code).hexdigest()},
+            {},
+        )
+        with self.assertRaises(subprocess.TimeoutExpired):
+            provider.invoke("check", 1, None)
+        # 3. Check that the child acquired the lock and released it after the deadline.
+        self.assertTrue((self.folder / "child.started").is_file())
+        with (self.folder / "child.lock").open("a") as lock:
+            for _ in range(20):
+                try:
+                    api.fcntl.flock(lock, api.fcntl.LOCK_EX | api.fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.05)
+            else:
+                self.fail("The descendant retained its lock after the deadline")
 
     def test_protected_results(self):
         """Transfer an authorized file and reject truncation and traversal.
@@ -746,3 +979,13 @@ class OfflineOperator(Fixture):
             self.operator.artifacts.send(
                 wire, job, {"artifacts": {"../secret": digest}}
             )
+        # 4. Reject a changed file before sending a manifest, even through a valid home alias.
+        alias = self.folder.parent / "host-alias"
+        alias.symlink_to(self.folder.parent, target_is_directory=True)
+        sender = self.api.Artifacts(alias / self.folder.name)
+        sender.send(io.BytesIO(), job, {"artifacts": {"health.html": digest}})
+        (folder / "health.html").write_bytes(b"unapproved")
+        untouched = io.BytesIO()
+        with self.assertRaises(PermissionError):
+            sender.send(untouched, job, {"artifacts": {"health.html": digest}})
+        self.assertEqual(untouched.getvalue(), b"")

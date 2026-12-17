@@ -7,16 +7,22 @@ case ":${PATH}:" in
   *) export PATH="${HOME}/dotfiles/bin:${PATH}" ;;
 esac
 
-# 1. Keep the existing shell levels and Saint Lucia timestamps.
+# 1. Send each message to the installed formatter, or print its text during setup.
+dotfiles_message() {
+  local formatter="$HOME/.local/share/dcpu/operator/bin/python"
+  if [ -x "$formatter" ] && TZ=America/St_Lucia "$formatter" -I -m ptcolors -- "$1" "$2" 2>/dev/null; then
+    return 0
+  fi
+  printf '%s\n' "$2"
+}
 msg() {
-  local level=notice text="$1"
   case "$1" in
-    fail|ok|warn|info) level="$1"; text="$2" ;;
+    fail|ok|warn|info) dotfiles_message "$1" "$2" ;;
+    *) dotfiles_message notice "$1" ;;
   esac
-  TZ=America/St_Lucia "$HOME/.local/share/dcpu/operator/bin/python" -I -m ptcolors -- "$level" "$text"
 }
 nmsg() {
-  msg "$1"
+  dotfiles_message notice "$1"
 }
 emsg() {
   msg "fail" "$1"

@@ -13,8 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Zsh for shell compatibility checks
-        run: sudo apt-get update && sudo apt-get install -y zsh
+      - name: Install the shell and Python virtual environment for installation tests
+        run: sudo apt-get update && sudo apt-get install -y zsh python3-venv
       - run: python3 -m unittest discover -s tests -p 'test_*.py'
       - name: Test guarded release synchronization
         run: |

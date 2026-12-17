@@ -2,8 +2,9 @@
 
 Use Bash or Zsh, Python 3.9+ with venv and OpenSSH with Ed25519 signing.
 The installer creates a private Python environment in
-`~/.local/share/dcpu/operator` and installs PTColors 1.2.0. Install or update
-each account before starting the service. Startup needs no package download.
+`~/.local/share/dcpu/operator` and installs PTColors 1.2.0. Shell helpers print
+plain text until the formatter is available. Install or update each account
+before starting the service. Startup needs no package download.
 Protect `~/.eci-operator` (0700) and its files (0600). Use separate OS accounts
 for clients who must not share file access.
 
@@ -17,7 +18,9 @@ for clients who must not share file access.
 - **Provider** — Check the operation, identity, job and JSON claim on every call.
   For `authorize-submit` and `authorize-recover`, return a positive integer for `minutes`
   and a lowercase SHA-256 `digest`. Recheck the plan before execution. Recovery
-  must never start a new job. Return only authorized JSON. For files in
+  must never start a new job. Keep subprocesses in the provider's process group.
+  The supervisor keeps running if the listener exits and stops the group at
+  the deadline. Return only authorized JSON. For files in
   `APPLICATION/runs/UUID`, map the allowed names to SHA-256 hashes in `artifacts`.
 
 See the [operator service](operator_service.py) for the request and response formats.

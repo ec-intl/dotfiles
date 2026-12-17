@@ -12,11 +12,19 @@ runtime="$HOME/.local/share/dcpu/operator"
 if ! "$runtime/bin/python" -I -c 'from importlib.metadata import version
 from ptcolors.ptcolors import PTColors
 raise SystemExit(version("ptcolors") != "1.2.0")' 2>/dev/null; then
-  python3 -I -m venv "$runtime" || exit 1
+  venv_options=()
+  # 1.1 Rebuild the dedicated environment if its interpreter link has stopped working.
+  if [[ -e "$runtime/bin/python" || -L "$runtime/bin/python" ]] &&
+     ! "$runtime/bin/python" -I -c 'pass' 2>/dev/null; then
+    venv_options+=(--clear)
+  fi
+  python3 -I -m venv "${venv_options[@]}" "$runtime" || exit 1
   "$runtime/bin/python" -I -m pip install --disable-pip-version-check --only-binary=:all: \
     'ptcolors==1.2.0' 'regex==2026.1.15' 'wcwidth==0.9.6' || exit 1
 fi
-ident=$(grep "Dotfile installation" < "${HOME}/.${1}rc" | wc -c)
+rc="$HOME/.${1}rc"
+ident=0
+if [ -f "$rc" ]; then ident=$(grep -c "Dotfile installation" "$rc"); fi
 if [ "$ident" -gt 0 ] && [ "${2:-}" != --update ]; then
   . "./src/bash/functions"
   wmsg "Dotfiles are already installed. Run ./update $1."
@@ -64,22 +72,24 @@ if [ "${2:-}" != --update ]; then
 fi
 . "./src/bash/functions"
 imsg "Installing ${1}..." || exit 1
-rc="${HOME}/.${1}rc"
+# 2.1 Follow an existing startup-file link and stage its replacement on the same filesystem.
+rc=$("$runtime/bin/python" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$rc") || exit 1
+replacement=$(mktemp "${rc}.XXXXXXXX") || exit 1
+trap 'rm -f "$replacement"' EXIT
+if [ -f "$rc" ]; then
+  cp -p "$rc" "$replacement" || exit 1
+fi
 if [ "${2:-}" = --update ]; then
-  # 2.1 Keep the existing startup file until both markers and the replacement are ready.
+  # 2.2 Remove the old block from the staged copy only after checking both markers.
   [ "$(grep -cx '# Dotfile installation start' "$rc")" = 1 ] || exit 1
   [ "$(grep -cx '# Dotfile installation end' "$rc")" = 1 ] || exit 1
-  replacement=$(mktemp "${rc}.XXXXXXXX") || exit 1
-  trap 'rm -f "$replacement"' EXIT
   awk '/^# Dotfile installation start$/ {inside=1; next}
        /^# Dotfile installation end$/ {if (!inside) exit 1; inside=0; next}
        !inside {print}
        END {if (inside) exit 1}' "$rc" > "$replacement" || exit 1
-  update_rc_file "$1" >> "$replacement" || exit 1
-  cat "$replacement" > "$rc" || exit 1
-else
-  update_rc_file "$1" >> "$rc" || exit 1
 fi
+update_rc_file "$1" >> "$replacement" || exit 1
+mv -f "$replacement" "$rc" || exit 1
 # Loop through all files in the bin directory and make them executable
 for file in "${HOME}"/dotfiles/bin/./*; do
   if [ -f "${file}" ]; then
