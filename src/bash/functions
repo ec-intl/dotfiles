@@ -303,7 +303,15 @@ _eci_run_compose() {
   esac
 }
 
-dcpu() { _eci_compose up "$@"; }
+dcpu() {
+  # Reserve the installed operator before consulting the working directory.
+  if [[ "${1:-}" == operator ]]; then
+    shift
+    /usr/bin/python3 -I "$HOME/dotfiles/src/bash/operator_service.py" "$@"
+    return $?
+  fi
+  _eci_compose up "$@"
+}
 dcpd() { _eci_compose down "${1:-}"; }
 dcpb() { _eci_compose build "${1:-}"; }
 dcpub() { _eci_compose up-build "$@"; }

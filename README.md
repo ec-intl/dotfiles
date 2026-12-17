@@ -217,3 +217,57 @@ From a clean checkout, `config-server <name>` fast-forwards local production
 from origin and creates `config/<name>` there. For an existing configuration
 branch use `git switch config/<name>`. Registered tasks invoked through
 `dcpu` or `dcpub` receive any arguments after the task name verbatim.
+
+## Local operator service
+
+After deployment, start one foreground listener from any directory.
+
+```sh
+dcpu operator start
+```
+
+Keep this shell open. Startup takes no job arguments and never submits or
+resumes work. Ctrl-C stops the listener. A stopped listener does not cancel
+a remote job. The application's deadline and independent cleanup still apply.
+
+From a separate, provisioned client session use
+`dcpu operator VERB IDENTITY APPLICATION JOB`. Choose `check` for a preview,
+`submit` for a new authorized job, `status` to inspect it, `result` for
+permitted files and `recover` only after reconciliation. A successful submit
+means the provider accepted the request locally. Check status before taking
+further action. Recovery keeps the original claim, UUID, digest and deadline.
+Never remove a claim to clear an error. File retrieval verifies SHA-256
+before returning the new local directory.
+
+### Deployment contract
+
+Install the production distribution with Bash or Zsh, system Python 3.9+
+and OpenSSH with Ed25519 signing support. The service owner controls
+`~/.eci-operator` (0700) and its private files (0600). Use separate OS
+accounts for mutually untrusted clients. Sessions sharing a UID share that
+account's filesystem access.
+
+Provision client accounts once with the service owner's numeric UID in
+`~/.eci-operator/host.uid` and a signing identity at `~/.ssh/eci-IDENTITY`.
+Keep private keys on the client. Use a public key file backed by the client's
+SSH agent for a protected signing key. The service verifies one signature per
+connection against a fresh challenge and the complete request. It never
+accepts a client program, shell command, file path or environment.
+
+Provision the service with the reviewed application package and private
+`policy.json`. Under `operators`, each identity needs its `key` (Ed25519
+public key without a comment), `expires` (Unix seconds) and `apps` mapping
+application names to allowed verbs. Under `providers`, each application
+needs the SHA-256 in `sha256`, an optional list of environment names in
+`environment` and `format` set to `zipapp` for an APPLICATION.pyz package.
+The default provider uses APPLICATION.py. Install both policy and provider
+directly in the private directory. Reject unknown grants by omission.
+
+Providers receive the operation, identity, job and JSON claim. Enforce job
+access on every invocation. Return only JSON safe for that caller.
+For authorize-submit and authorize-recover return positive integer `minutes`
+and a 64-character lowercase SHA-256 `digest`. Recheck the same plan before
+effects. A provider must never create fresh work during recovery. Keep
+result files beneath APPLICATION/runs/UUID. Return an `artifacts` mapping of
+allowed basenames to SHA-256 digests. Use application approval records to
+authorize subsequent jobs without changing the listener or client keys.
