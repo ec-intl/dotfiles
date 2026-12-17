@@ -152,7 +152,6 @@ class Fixture(unittest.TestCase):
 
         :returns: None.
         :rtype: None
-        :raises AssertionError: A listener already owns the test account's socket.
         :raises subprocess.CalledProcessError: OpenSSH cannot create a test key.
         """
         # 1. Register a conflicting operator task in the temporary working directory.
@@ -163,20 +162,16 @@ class Fixture(unittest.TestCase):
         self.cwd.mkdir()
         registry = self.cwd / ".eci"
         registry.mkdir()
-        (registry / "compose-tasks").write_text("operator\n")
+        (registry / "compose-tasks").write_text("station-ec2\noperator\n")
         handler = registry / "compose-task"
         handler.write_text("#!/bin/sh\ntouch intercepted\n")
         handler.chmod(0o755)
-        # 2. Stop the test if the account's listener socket already exists.
-        self.address = Path("/tmp") / ("eci-dcpu-" + str(os.getuid())) / "service.sock"
-        if self.address.exists():
-            self.fail("Existing listener. Run tests on an isolated account.")
         self.homes = {}
         self.policy = {
             "operators": {},
             "providers": {"demo": {"sha256": hashlib.sha256(PROVIDER).hexdigest()}},
         }
-        # 3. Create separate client keys and grant access to Alice and Bob.
+        # 2. Create separate client keys and grant access to Alice and Bob.
         for actor in ("host", "alice", "bob", "unknown"):
             home = self.homes[actor] = root / actor
             self.distribution.provision(home)
@@ -209,7 +204,7 @@ class Fixture(unittest.TestCase):
                         "demo": ["check", "status", "submit", "result", "recover"]
                     },
                 }
-        # 4. Write the provider and its policy, including the provider's SHA-256 digest.
+        # 3. Write the provider and its policy, including the provider's SHA-256 digest.
         self.write(self.folder / "demo.py", PROVIDER)
         self.publish()
 
@@ -252,7 +247,7 @@ class Fixture(unittest.TestCase):
             [
                 shell,
                 "-c",
-                '. "$1" >/dev/null; shift; dcpu operator "$@"',
+                '. "$1" >/dev/null; shift; eci-operator "$@"',
                 "test",
                 str(self.homes[actor] / ("." + shell + "rc")),
                 *args,
@@ -410,6 +405,10 @@ class InstalledOperator(Fixture):
         """
         # 1. Prepare the installed clients before starting the service.
         super().setUp()
+        # 2. Stop the test if the account's listener socket already exists.
+        self.address = Path("/tmp") / ("eci-dcpu-" + str(os.getuid())) / "service.sock"
+        if self.address.exists():
+            self.fail("Existing listener. Run tests on an isolated account.")
         self.start()
 
     def test_listener_interrupt_leaves_supervisor_running(self):
@@ -753,6 +752,162 @@ class OfflineOperator(Fixture):
                     )
                 self.assertFalse((self.cwd / "intercepted").exists())
 
+    def test_client_stages(self):
+        """Distinguish local failures from a lost reply and a listener denial.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: The client leaks data, sends twice or mislabels a failure.
+        """
+        # 1. Simulate the peer and the signer without opening a host socket.
+        client = self.api.Operator(self.homes["alice"])
+        address = Mock()
+        address.lstat.return_value.st_uid = os.getuid()
+        for expected in ("C04", "C05", "C06", "C07", "C08", "C09"):
+            peer = Mock()
+            peer.makefile.return_value = io.BytesIO(
+                b"0" * 64
+                + b"\n"
+                + (b'{"ok":false}\n' if expected == "C09" else b"secret")
+            )
+            if expected == "C04":
+                peer.connect.side_effect = ConnectionRefusedError("secret")
+            if expected == "C05":
+                peer.makefile.return_value = io.BytesIO(b"secret\n")
+            if expected == "C07":
+                peer.sendall.side_effect = BrokenPipeError("secret")
+            with self.subTest(expected=expected), patch.object(
+                client.installation, "endpoint", return_value=address
+            ), patch.object(self.api.socket, "socket") as factory, patch.object(
+                self.api.SignedRequest, "sign", return_value=b"secret"
+            ) as sign, patch.object(
+                sys, "stderr", io.StringIO()
+            ) as err, patch.object(
+                sys, "stdout", io.StringIO()
+            ) as out:
+                factory.return_value.__enter__.return_value = peer
+                if expected == "C06":
+                    sign.side_effect = subprocess.CalledProcessError(1, "secret")
+                # 2. Check the stage and count attempts, including a partial send.
+                with self.assertRaises(SystemExit) as failure:
+                    client.run(["check", "alice", "demo", "alice-one"])
+                self.assertEqual(failure.exception.code, 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn(expected, err.getvalue())
+                self.assertNotIn("secret", err.getvalue())
+                self.assertEqual(
+                    peer.sendall.call_count, int(expected in ("C07", "C08", "C09"))
+                )
+
+    def test_listener_stages(self):
+        """Keep the provider exit and signature failure local to the host.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: The listener reveals an internal detail or loses the stage.
+        """
+        # 1. Send a forged proof, then invoke providers with reserved and unrelated exits.
+        request = ["check", "alice", "demo", "alice-one"]
+        for code, status in (("L06", None), ("P83", 83), ("P_EXIT", 7)):
+            with self.subTest(code=code), patch.object(
+                sys, "stderr", io.StringIO()
+            ) as err:
+                if status is not None:
+                    body = b"import sys; print('secret'); sys.exit(%d)" % status
+                    self.write(self.folder / "demo.py", body)
+                    self.policy["providers"]["demo"]["sha256"] = hashlib.sha256(
+                        body
+                    ).hexdigest()
+                    self.publish()
+                response, _ = self.exchange(
+                    request, "bob" if status is None else "alice"
+                )
+                # 2. Compare the wire response with the original one-field denial.
+                self.assertEqual(response, {"ok": False})
+                self.assertIn(code, err.getvalue())
+                self.assertNotIn("secret", err.getvalue())
+                self.assertNotIn("alice", err.getvalue())
+
+    def test_operator_profile(self):
+        """Route the operator profile through Compose and reject retired commands.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: A shell starts a stale task or changes arguments or status.
+        """
+        # 1. Record unrelated task arguments and simulate a Docker failure in each shell.
+        handler = self.cwd / ".eci/compose-task"
+        handler.write_text(
+            '#!/bin/sh\ntouch intercepted\nprintf "%s\\n" "$@"\nexit 46\n'
+        )
+        commands = {
+            "dcpu": "up",
+            "dcpub": "up --build",
+            "dcpd": "down",
+            "dcpb": "build",
+            "dcpud": "up -d",
+        }
+        for shell in self.distribution.shells:
+            home = self.homes["alice"]
+
+            def invoke(*args):
+                """Run a helper with literal arguments in a new installed shell.
+
+                :param str args: The helper name and its ordered arguments.
+                :returns: The exit status and both captured streams.
+                :rtype: subprocess.CompletedProcess
+                :raises OSError: The shell cannot start.
+                """
+                # 1. Source the installed functions and bypass Docker Desktop housekeeping.
+                return subprocess.run(
+                    [
+                        shell,
+                        "-c",
+                        '. "$1" >/dev/null; shift; docker() { echo "$@"; return 47; }; "$@"',
+                        "test",
+                        str(home / ("." + shell + "rc")),
+                        *args,
+                    ],
+                    cwd=self.cwd,
+                    env={
+                        "HOME": str(home),
+                        "PATH": "/usr/bin:/bin",
+                        "DOCKER_HOST": "test",
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+
+            # 2. Test each profile operation and prevent any dispatch for stale commands.
+            marker = self.cwd / "intercepted"
+            marker.unlink(missing_ok=True)
+            for helper, operation in commands.items():
+                result = invoke(helper, "operator")
+                self.assertEqual(result.returncode, 47, result.stderr)
+                self.assertEqual(
+                    result.stdout.strip(), "compose --profile operator " + operation
+                )
+                for verb in ("start", "check", "submit", "status", "result", "recover"):
+                    stale = invoke(helper, "operator", verb)
+                    self.assertEqual(stale.returncode, 2, stale.stderr)
+                    self.assertEqual(stale.stdout, "")
+                    self.assertIn("C_SYNTAX", stale.stderr)
+            self.assertFalse(marker.exists())
+            # 3. Check a registered task with a space in one argument.
+            for helper, operation in (
+                ("dcpu", "up"),
+                ("dcpub", "up-build"),
+                ("dcpd", "down"),
+                ("dcpb", "build"),
+                ("dcpud", "up-detached"),
+            ):
+                other = invoke(helper, "station-ec2", "extra", "two words")
+                self.assertEqual(other.returncode, 46)
+                expected = [operation, "station-ec2"]
+                if helper in ("dcpu", "dcpub"):
+                    expected.extend(["extra", "two words"])
+                self.assertEqual(other.stdout.splitlines(), expected)
+
     def test_installed_dispatch(self):
         """Check both installed shells from an unrelated, conflicting checkout.
 
@@ -768,7 +923,7 @@ class OfflineOperator(Fixture):
                 self.assertNotEqual(process.returncode, 0)
                 self.assertEqual(out, "")
                 self.assertIn("FAILURE", err)
-                self.assertIn("request denied", err)
+                self.assertIn("C01", err)
                 self.assertFalse((self.cwd / "intercepted").exists())
 
     def test_interrupted_and_expired(self):

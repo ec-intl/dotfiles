@@ -220,17 +220,21 @@ branch use `git switch config/<name>`. Registered tasks invoked through
 
 ## Local operator service
 
+Open a new shell after upgrading. The Compose helpers reserve `operator`
+for the profile, even when a checkout registers a task with that name.
+Use `dcpu operator` for Compose. Pass service verbs only to `eci-operator`.
+
 **Host** — Start the listener once from any directory. Keep the terminal open.
 
 ```sh
-dcpu operator start
+eci-operator start
 ```
 
 Startup launches no jobs. Ctrl-C stops the listener. Remote jobs continue
 until completion or their original deadline.
 
 **Operator** — From a separate authorized session, run
-`dcpu operator VERB IDENTITY APPLICATION JOB`. Reuse the listener for later jobs.
+`eci-operator VERB IDENTITY APPLICATION JOB`. Reuse the listener for later jobs.
 
 | Verb | When to use it |
 | --- | --- |

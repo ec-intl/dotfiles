@@ -24,3 +24,36 @@ for clients who must not share file access.
   `APPLICATION/runs/UUID`, map the allowed names to SHA-256 hashes in `artifacts`.
 
 See the [operator service](operator_service.py) for the request and response formats.
+
+## Diagnose a failure
+
+Open a new shell after updating. Use `eci-operator start` only when no listener
+owns the lock. Use `eci-operator VERB IDENTITY APPLICATION JOB` in a second shell.
+An older listener accepts the signed protocol but cannot report local stages.
+
+Read the code in the terminal that printed it. Share only the code and time.
+For C07–C11, have the owner reconcile the job before any further action.
+Never repeat a submission or remove a lock, socket or claim to diagnose a failure.
+
+| Client | Stage |
+| --- | --- |
+| C_SYNTAX | Use the operator profile alone. Pass native verbs to `eci-operator`. |
+| C_INSTALL / C00 | Installed runtime or script / private account directory |
+| C01 / C02 | Arguments / host UID file |
+| C03 / C04 | Socket owner and type / connection |
+| C05 / C06 | Listener challenge / SSH signing |
+| C07 / C08 | Transmission / reply. The outcome is unknown. |
+| C09 | The listener refused the request. Ask the owner for the listener code. |
+| C10 / C11 | Artifact verification / local output |
+
+| Listener | Stage |
+| --- | --- |
+| L00 / L01 | Socket directory / policy file |
+| L02 / L03 / L04 | Listener lock / socket setup / service loop |
+| L05 / L06 | Request framing / grant or signature verification |
+| L07 / L08 / L09 | Provider verification / job lookup / dispatch |
+| L10 / L11 | Artifact delivery / response encoding |
+| P_TIMEOUT / P_EXIT | Provider deadline / other unsuccessful exit |
+| P80–P89 | Reserved provider exits. Consult the installed provider's code table. |
+
+The listener keeps provider output and internal codes off the denial response.

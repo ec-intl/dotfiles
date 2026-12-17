@@ -342,6 +342,21 @@ class Provider:
                 return self._read_response(process, deadline, timeout)
 
     @staticmethod
+    def failure_code(error):
+        """Select a local dispatch code without copying provider output.
+
+        :param Exception error: The exception from a job dispatch.
+        :returns: A reserved provider code or the general dispatch code.
+        :rtype: str
+        """
+        # 1. Map only the reserved exit range and the subprocess deadline.
+        if isinstance(error, subprocess.TimeoutExpired):
+            return "P_TIMEOUT"
+        if isinstance(error, subprocess.CalledProcessError):
+            return f"P{error.returncode}" if 80 <= error.returncode <= 89 else "P_EXIT"
+        return "L09"
+
+    @staticmethod
     def _read_response(process, deadline, timeout):
         """Read bounded stdout and stop the entire provider group on failure.
 
@@ -862,6 +877,7 @@ class Operator:
         self.environment = os.environ if environment is None else environment
         self.jobs = JobRegistry(self.installation, clock)
         self.artifacts = Artifacts(self.root)
+        self.stage = "C00"
 
     @staticmethod
     def _read_request(reader, connection):
@@ -914,23 +930,30 @@ class Operator:
         nonce = secrets.token_hex(32)
         writer.write(nonce.encode() + b"\n")
         try:
+            stage = "L05"
             request, signature = self._read_request(reader, connection)
             # 2. Verify the signature and grant before loading the provider and claim.
             signed = SignedRequest(request)
+            stage = "L06"
             grant = signed.authenticate(
                 self.installation, nonce, signature, self.jobs.clock()
             )
+            stage = "L07"
             provider = Provider(self.installation, signed, grant, self.environment)
+            stage = "L08"
             job = Job(self.jobs, signed, provider)
+            stage = "L09"
             result = job.dispatch()
             if (
                 request[0] == "result"
                 and isinstance(result, dict)
                 and "artifacts" in result
             ):
+                stage = "L10"
                 connection.settimeout(120)
                 self.artifacts.send(writer, job, result)
                 return
+            stage = "L11"
             response = Response.encode({"ok": True, "data": result})
         except (
             ValueError,
@@ -939,11 +962,28 @@ class Operator:
             KeyError,
             OSError,
             subprocess.SubprocessError,
-        ):
-            # 3. Replace the exception details with a single false status flag.
+        ) as error:
+            # 3. Keep each thread's stage on the host and send only the denial flag.
+            if stage == "L09":
+                stage = Provider.failure_code(error)
+            self._report(stage)
             connection.settimeout(REQUEST_TIMEOUT)
             response = Response.encode({"ok": False})
         writer.write(response)
+
+    @staticmethod
+    def _report(message):
+        """Write a fixed diagnostic to stderr without interrupting a denial.
+
+        :param str message: The local stage message without request or exception data.
+        :returns: None.
+        :rtype: None
+        """
+        # 1. Ignore a closed diagnostic stream so the peer still receives its reply.
+        try:
+            PTColors(stream=sys.stderr).failmsg(message)
+        except (OSError, ValueError):
+            pass
 
     def serve(self):
         """Own a single private socket. Never start work on startup or restart.
@@ -957,10 +997,14 @@ class Operator:
         :raises KeyboardInterrupt: The foreground operator interrupts the listener.
         """
         # 1. Acquire the listener's file lock before unlinking an existing socket.
+        self.stage = "L00"
         address = self.installation.endpoint(os.getuid())
+        self.stage = "L01"
         self.installation.private(self.root / "policy.json")
+        self.stage = "L02"
         with (address.parent / "listener.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.stage = "L03"
             if address.is_socket():
                 address.unlink()
             # 2. Bind the socket, serve requests and unlink the socket on exit.
@@ -972,6 +1016,7 @@ class Operator:
                         PTColors().infomsg("Operator listening")
                     else:
                         print("Operator listening", flush=True)
+                    self.stage = "L04"
                     service.serve_forever()
                 finally:
                     address.unlink(missing_ok=True)
@@ -993,27 +1038,41 @@ class Operator:
         :raises subprocess.SubprocessError: OpenSSH fails to sign the request.
         """
         # 1. Read the host UID and compare it with the socket owner's UID.
+        self.stage = "C01"
         signed = SignedRequest(request)
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(AUTH_TIMEOUT + 20)
+            self.stage = "C02"
             uid = int(self.installation.private(self.root / "host.uid").read_text())
+            self.stage = "C03"
             address = self.installation.endpoint(uid)
             if not address.is_socket() or address.lstat().st_uid != uid:
                 raise PermissionError("Invalid listener")
+            self.stage = "C04"
             connection.connect(str(address))
+            self.stage = "C05"
             stream = connection.makefile("rb")
             nonce = stream.readline(66).decode().strip()
             if not re.fullmatch("[0-9a-f]{64}", nonce):
                 raise ValueError("Invalid challenge")
             # 2. Sign the challenge and send the request as a single JSON line.
-            connection.sendall(signed.sign(self.installation.home, nonce))
+            self.stage = "C06"
+            message = signed.sign(self.installation.home, nonce)
+            self.stage = "C07"
+            connection.sendall(message)
+            self.stage = "C08"
             response = json.loads(stream.readline(LIMIT))
+            if not isinstance(response, dict) or type(response.get("ok")) is not bool:
+                raise ValueError("Invalid response")
             if not response["ok"]:
+                self.stage = "C09"
                 raise PermissionError("Denied")
             if "files" in response:
+                self.stage = "C10"
                 response["data"]["directory"] = self.artifacts.receive(
                     stream, response["files"]
                 )
+            self.stage = "C11"
             print(json.dumps(response["data"]))
 
     def run(self, args):
@@ -1031,6 +1090,7 @@ class Operator:
         """
         # 1. Set the umask to 0077 and check the operator directory's ownership and mode.
         os.umask(0o077)
+        self.stage = "C00"
         try:
             self.root.mkdir(mode=0o700, exist_ok=True)
             self.installation.private(self.root)
@@ -1041,11 +1101,9 @@ class Operator:
                 self.client(args)
         except KeyboardInterrupt:
             sys.exit(130)
-        except (ValueError, OSError, KeyError, subprocess.SubprocessError):
-            # 3. Send a fixed diagnostic to stderr without disclosing the exception.
-            PTColors(stream=sys.stderr).failmsg(
-                "Operator unavailable or request denied. Check status before retrying."
-            )
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+            # 3. Print only the fixed local stage, even after an uncertain delivery.
+            self._report(self.stage)
             sys.exit(1)
 
 
