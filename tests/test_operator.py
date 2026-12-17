@@ -893,20 +893,12 @@ class OfflineOperator(Fixture):
                     self.assertEqual(stale.stdout, "")
                     self.assertIn("C_SYNTAX", stale.stderr)
             self.assertFalse(marker.exists())
-            # 3. Check a registered task with a space in one argument.
-            for helper, operation in (
-                ("dcpu", "up"),
-                ("dcpub", "up-build"),
-                ("dcpd", "down"),
-                ("dcpb", "build"),
-                ("dcpud", "up-detached"),
-            ):
-                other = invoke(helper, "station-ec2", "extra", "two words")
-                self.assertEqual(other.returncode, 46)
-                expected = [operation, "station-ec2"]
-                if helper in ("dcpu", "dcpub"):
-                    expected.extend(["extra", "two words"])
-                self.assertEqual(other.stdout.splitlines(), expected)
+            # 3. Reject arguments for unrelated legacy tasks before dispatch.
+            for helper in commands:
+                other = invoke(helper, "station-ec2", "extra")
+                self.assertEqual(other.returncode, 2)
+                self.assertEqual(other.stdout, "")
+            self.assertFalse(marker.exists())
 
     def test_installed_dispatch(self):
         """Check both installed shells from an unrelated, conflicting checkout.
@@ -915,15 +907,26 @@ class OfflineOperator(Fixture):
         :rtype: None
         :raises AssertionError: A shell runs a local task or accepts the invalid operation.
         """
-        # 1. Run an invalid verb through each installed shell and check the local task marker.
+        # 1. Plant a local Makefile and verify that neither shell loads it.
+        (self.cwd / "Makefile").write_text("$(shell touch intercepted)\n")
+        # 2. Pass a literal Make expression as a client field to the installed interpreter.
         for shell in self.distribution.shells:
             with self.subTest(shell=shell):
-                process = self.command("alice", "bogus", shell=shell)
+                process = self.command(
+                    "alice",
+                    "check",
+                    "alice",
+                    "demo",
+                    "$(shell touch intercepted)",
+                    shell=shell,
+                )
                 out, err = process.communicate(timeout=10)
                 self.assertNotEqual(process.returncode, 0)
                 self.assertEqual(out, "")
                 self.assertIn("FAILURE", err)
                 self.assertIn("C01", err)
+                self.assertNotIn("Makefile", err)
+                self.assertNotIn("make:", err)
                 self.assertFalse((self.cwd / "intercepted").exists())
 
     def test_interrupted_and_expired(self):

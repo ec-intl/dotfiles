@@ -10,10 +10,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class ComposeTasks(unittest.TestCase):
-    """Repository tasks preserve profile fallback, arguments and exit status."""
+class ComposeProfiles(unittest.TestCase):
+    """Compose helpers select profiles and preserve Docker's exit status."""
 
     def test_dispatch_in_supported_shells(self):
+        """Verify normal profiles, stale registrations and invalid arguments.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: A helper invokes a local task or changes Docker's arguments
+            or exit status.
+        """
+        # 1. Load the wrappers in fresh shells with only fixture executables.
         source = (ROOT / "src/bash/functions").read_text()
         functions = source.split("# Docker compose functions", 1)[1].split(
             "# Run functions", 1
@@ -26,72 +34,73 @@ class ComposeTasks(unittest.TestCase):
                 (root / "functions").write_text(functions)
                 binary = root / "docker"
                 binary.write_text(
-                    '#!/bin/sh\nprintf "%s\\n" "$@" > "$TASK_LOG"\nexit "${TASK_STATUS:-0}"\n'
+                    '#!/bin/sh\nprintf "%s\\n" "$@" > "$DOCKER_LOG"\nexit "$DOCKER_STATUS"\n'
                 )
                 binary.chmod(0o755)
-                log = root / "args"
+                log = root / "docker-args"
                 env = dict(
                     os.environ,
                     PATH=folder + os.pathsep + os.environ["PATH"],
                     HOME=folder,
-                    TASK_LOG=str(log),
+                    DOCKER_LOG=str(log),
+                    DOCKER_STATUS="47",
                 )
 
-                def run(command, status=0):
+                def run(*args):
+                    """Run the helper and capture its exit status and Docker arguments.
+
+                    :param tuple[str, ...] args: The shell helper and its arguments.
+                    :returns: The shell status and the recorded Docker arguments.
+                    :rtype: tuple[int, list[str]]
+                    :raises OSError: The shell cannot start or a fixture file cannot be read.
+                    """
+                    # 1. Reset the log and pass literal arguments through a fresh shell.
+                    log.unlink(missing_ok=True)
                     result = subprocess.run(
-                        [shell, "-c", ". ./functions; " + command],
+                        [
+                            shell,
+                            "-c",
+                            '. ./functions; emsg() { printf "%s\\n" "$1"; }; "$@"',
+                            "test",
+                            *args,
+                        ],
                         cwd=folder,
                         env=env,
                         text=True,
                         capture_output=True,
                         check=False,
                     )
-                    self.assertEqual(result.returncode, status, result.stderr)
-                    return log.read_text().splitlines() if log.exists() else []
+                    return result.returncode, (
+                        log.read_text().splitlines() if log.exists() else []
+                    )
 
-                self.assertEqual(
-                    run("dcpu production"), ["compose", "--profile", "production", "up"]
-                )
-                self.assertEqual(
-                    run("dcpub ci-testing"),
-                    ["compose", "--profile", "ci-testing", "up", "--build"],
-                )
-                profile_commands = {
+                # 2. Install a stale registration that would leave a marker if invoked.
+                (root / ".eci").mkdir()
+                (root / ".eci/compose-tasks").write_text("preview\noperator\n*\n")
+                handler = root / ".eci/compose-task"
+                handler.write_text("#!/bin/sh\ntouch intercepted\nexit 46\n")
+                handler.chmod(0o755)
+                operations = {
                     "dcpu": ["up"],
                     "dcpub": ["up", "--build"],
                     "dcpd": ["down"],
                     "dcpb": ["build"],
                     "dcpud": ["up", "-d"],
                 }
-                for helper, arguments in profile_commands.items():
-                    self.assertEqual(
-                        run(helper + " '*'"), ["compose", "--profile", "*"] + arguments
-                    )
-                (root / ".eci").mkdir()
-                (root / ".eci/compose-tasks").write_text("preview\n*\n")
-                handler = root / ".eci/compose-task"
-                handler.write_text(binary.read_text())
-                handler.chmod(0o755)
-                for helper, arguments in profile_commands.items():
-                    self.assertEqual(
-                        run(helper + " '*'"), ["compose", "--profile", "*"] + arguments
-                    )
-                for helper, operation in [
-                    ("dcpu", "up"),
-                    ("dcpub", "up-build"),
-                    ("dcpd", "down"),
-                    ("dcpb", "build"),
-                    ("dcpud", "up-detached"),
-                ]:
-                    self.assertEqual(run(helper + " preview"), [operation, "preview"])
-                self.assertEqual(run("dcpu preview uk-squid 'two words'"),
-                                 ["up", "preview", "uk-squid", "two words"])
-                env["TASK_STATUS"] = "47"
-                run("dcpu preview", 47)
-                run("dcpu production", 47)
-                del env["TASK_STATUS"]
-                for invalid in ("", "--help", "../preview", "'preview;echo bad'"):
-                    log.unlink(missing_ok=True)
-                    self.assertEqual(run("dcpu " + invalid, 2), [])
-                handler.chmod(0o644)
-                run("dcpu preview", 2)
+                # 3. Check plain and registered profiles, then reject invalid argument vectors.
+                for helper, operation in operations.items():
+                    for profile in ("production", "preview", "operator", "*"):
+                        self.assertEqual(
+                            run(helper, profile),
+                            (47, ["compose", "--profile", profile, *operation]),
+                        )
+                    for invalid in (
+                        (),
+                        ("--help",),
+                        ("../preview",),
+                        ("preview;echo bad",),
+                        ("preview", "two words"),
+                        ("operator", "start"),
+                    ):
+                        self.assertEqual(run(helper, *invalid), (2, []))
+                self.assertFalse((root / "intercepted").exists())

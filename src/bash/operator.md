@@ -1,6 +1,6 @@
 # Operator setup and provider requirements
 
-Use Bash or Zsh, Python 3.9+ with venv and OpenSSH with Ed25519 signing.
+Use Bash or Zsh, GNU Make, Python 3.9+ with venv and OpenSSH with Ed25519 signing.
 The installer creates a private Python environment in
 `~/.local/share/dcpu/operator` and installs PTColors 1.2.0. Shell helpers print
 plain text until the formatter is available. Install or update each account
@@ -37,8 +37,8 @@ Never repeat a submission or remove a lock, socket or claim to diagnose a failur
 
 | Client | Stage |
 | --- | --- |
-| C_SYNTAX | Use the operator profile alone. Pass native verbs to `eci-operator`. |
-| C_INSTALL / C00 | Installed runtime or script / private account directory |
+| C_SYNTAX | Supply one Compose profile. Pass native verbs to `eci-operator`. |
+| C_INSTALL / C00 | Make, installed runtime or script / private account directory |
 | C01 / C02 | Arguments / host UID file |
 | C03 / C04 | Socket owner and type / connection |
 | C05 / C06 | Listener challenge / SSH signing |
