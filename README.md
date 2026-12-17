@@ -271,3 +271,16 @@ effects. A provider must never create fresh work during recovery. Keep
 result files beneath APPLICATION/runs/UUID. Return an `artifacts` mapping of
 allowed basenames to SHA-256 digests. Use application approval records to
 authorize subsequent jobs without changing the listener or client keys.
+
+### Reviewing a new provider
+
+Follow one request through `Operator.handle` in `src/bash/operator_service.py`.
+`SignedRequest` checks the grant and signature. `Provider` pins the code and
+passes only the approved environment. The host reserves `HOME` and `PATH`.
+`Job.dispatch` handles queries before the write path. `JobRegistry` owns
+live workers for one listener, while `Job.reserve` persists the claim across
+restarts. `Artifacts` checks the delivery before the client exposes it.
+
+Use `tests/test_operator.py` to exercise these boundaries with a fixture
+provider. Adding an application requires its own package and policy entry.
+Keep application-specific verbs and approval rules inside the provider.
