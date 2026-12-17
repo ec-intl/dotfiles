@@ -10,6 +10,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -72,11 +73,14 @@ class InstalledDistribution:
         # 2. Commit the fixture distribution locally and clone it into the seed home.
         env = {
             "HOME": str(self.home),
-            "PATH": "/usr/bin:/bin",
+            "PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin",
             "USER": "fixture",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
         }
+        # 2.1 Use an offline wheel directory when testing an unpublished release.
+        if "PIP_FIND_LINKS" in os.environ:
+            env.update(PIP_FIND_LINKS=os.environ["PIP_FIND_LINKS"], PIP_NO_INDEX="1")
         for command in (
             ["git", "init", "-b", "production"],
             ["git", "add", "."],
@@ -116,7 +120,9 @@ class InstalledDistribution:
         :raises OSError: The destination exists or the fixture cannot copy the installation.
         """
         # 1. Copy the seed home, including its startup files and local Git configuration.
-        shutil.copytree(self.home, home)
+        shutil.copytree(self.home, home, ignore=shutil.ignore_patterns(".local"))
+        # 2. Share only the installed interpreter. Keep credentials and policies separate.
+        (home / ".local").symlink_to(self.home / ".local", target_is_directory=True)
 
 
 class Fixture(unittest.TestCase):
@@ -460,7 +466,11 @@ class OfflineOperator(Fixture):
             "operator_service", ROOT / "src/bash/operator_service.py"
         )
         self.api = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.api)
+        # 1.1 Resolve PTColors from the installed environment, as the command does.
+        runtime = self.homes["host"] / ".local/share/dcpu/operator/lib"
+        packages = next(runtime.glob("python*/site-packages"))
+        with patch.object(sys, "path", [str(packages), *sys.path]):
+            spec.loader.exec_module(self.api)
         # 2. Create the operator under the fixture's host home and set a private file mask.
         self.operator = self.api.Operator(self.homes["host"])
         self.addCleanup(os.umask, os.umask(0o077))
@@ -548,6 +558,39 @@ class OfflineOperator(Fixture):
         self.write(self.folder / "demo.py", PROVIDER + b"\n")
         self.call("alice", "status", "alice-one", False)
 
+    def test_installed_messages(self):
+        """Check the shell helpers outside the checkout with an isolated home.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: The formatter changes the level or executes the message.
+        :raises subprocess.CalledProcessError: The shell cannot load the installed module.
+        :raises OSError: The shell cannot start.
+        """
+        # 1. Pass literal shell syntax through the installed helper as a single argument.
+        home = self.homes["alice"]
+        for shell in self.distribution.shells:
+            with self.subTest(shell=shell):
+                result = subprocess.run(
+                    [
+                        shell,
+                        "-c",
+                        '. "$1" >/dev/null; imsg "$2"; nmsg "done"',
+                        "test",
+                        str(home / ("." + shell + "rc")),
+                        "--$(touch intercepted)",
+                    ],
+                    cwd=self.cwd,
+                    env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("INFORMATION", result.stdout)
+                self.assertIn("--$(touch intercepted)", result.stdout)
+                self.assertIn("NOTICE", result.stdout)
+                self.assertFalse((self.cwd / "intercepted").exists())
+
     def test_installed_dispatch(self):
         """Check both installed shells from an unrelated, conflicting checkout.
 
@@ -561,6 +604,8 @@ class OfflineOperator(Fixture):
                 process = self.command("alice", "bogus", shell=shell)
                 out, err = process.communicate(timeout=10)
                 self.assertNotEqual(process.returncode, 0)
+                self.assertEqual(out, "")
+                self.assertIn("FAILURE", err)
                 self.assertIn("request denied", err)
                 self.assertFalse((self.cwd / "intercepted").exists())
 

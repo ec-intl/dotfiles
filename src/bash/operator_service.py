@@ -19,6 +19,8 @@ import time
 import uuid
 from pathlib import Path
 
+from ptcolors.ptcolors import PTColors
+
 # Protocol v1 signs compact JSON and caps the response header at 64 KiB.
 NAMESPACE = "eci.dcpu.operator.v1"
 VERBS = ("check", "submit", "status", "result", "recover")
@@ -792,7 +794,11 @@ class Operator:
             with Service(address, self) as service:
                 address.chmod(0o622)
                 try:
-                    print("Operator listening", flush=True)
+                    # 2.1 Preserve the readiness record for clients that read a pipe.
+                    if sys.stdout.isatty():
+                        PTColors().infomsg("Operator listening")
+                    else:
+                        print("Operator listening", flush=True)
                     service.serve_forever()
                 finally:
                     address.unlink(missing_ok=True)
@@ -863,9 +869,11 @@ class Operator:
         except KeyboardInterrupt:
             sys.exit(130)
         except (ValueError, OSError, KeyError, subprocess.SubprocessError):
-            sys.exit(
+            # 3. Send a fixed diagnostic to stderr without disclosing the exception.
+            PTColors(stream=sys.stderr).failmsg(
                 "Operator unavailable or request denied. Check status before retrying."
             )
+            sys.exit(1)
 
 
 if __name__ == "__main__":

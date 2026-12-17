@@ -1,6 +1,9 @@
 # Operator setup and provider requirements
 
-Use Bash or Zsh, Python 3.9+ and OpenSSH with Ed25519 signing.
+Use Bash or Zsh, Python 3.9+ with venv and OpenSSH with Ed25519 signing.
+The installer creates a private Python environment in
+`~/.local/share/dcpu/operator` and installs PTColors 1.2.0. Install or update
+each account before starting the service. Startup needs no package download.
 Protect `~/.eci-operator` (0700) and its files (0600). Use separate OS accounts
 for clients who must not share file access.
 
