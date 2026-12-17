@@ -7,14 +7,31 @@ if [ "$1" != "zsh" ] && [ "$1" != "bash" ]; then
   echo "Installation Error:: The first argument must be either 'zsh' or 'bash'."
   exit 1
 fi
-ident=$(grep "Dotfile installation" < "${HOME}/.${1}rc" | wc -c)
-if [ "$ident" -gt 0 ]; then
+# 1. Install the shared formatter before any shell helper writes a message.
+runtime="$HOME/.local/share/dcpu/operator"
+if ! "$runtime/bin/python" -I -c 'from importlib.metadata import version
+from ptcolors.ptcolors import PTColors
+raise SystemExit(version("ptcolors") != "1.2.0")' 2>/dev/null; then
+  venv_options=()
+  # 1.1 Rebuild the dedicated environment if its interpreter link has stopped working.
+  if [[ -e "$runtime/bin/python" || -L "$runtime/bin/python" ]] &&
+     ! "$runtime/bin/python" -I -c 'pass' 2>/dev/null; then
+    venv_options+=(--clear)
+  fi
+  python3 -I -m venv "${venv_options[@]}" "$runtime" || exit 1
+  "$runtime/bin/python" -I -m pip install --disable-pip-version-check --only-binary=:all: \
+    'ptcolors==1.2.0' 'regex==2026.1.15' 'wcwidth==0.9.6' || exit 1
+fi
+rc="$HOME/.${1}rc"
+ident=0
+if [ -f "$rc" ]; then ident=$(grep -c "Dotfile installation" "$rc"); fi
+if [ "$ident" -gt 0 ] && [ "${2:-}" != --update ]; then
   . "./src/bash/functions"
-  wmsg "Dotfiles are already installed. Delete the existing installation and try again."
+  wmsg "Dotfiles are already installed. Run ./update $1."
   exit 1
 fi
 update_rc_file() {
-cat <<EOF >> "${HOME}/.${1}rc"
+cat <<EOF
 # Dotfile installation start
 # Source dotfiles_dirs
 source "\${HOME}/dotfiles/src/bash/functions"
@@ -39,6 +56,8 @@ export PATH="\${HOME}/dotfiles/bin:\${PATH}"
 # Add functions
 [ -d "\${HOME}/bash-src/src" ] && cd "\${HOME}/bash-src/src" && git checkout production &> /dev/null &&  git pull &> /dev/null && {
   for file in *; do
+    # Keep the installed PTColors presenter when loading additional shell utilities.
+    [ "\$file" = print_utilities.sh ] && continue
     source "\$BASHSRCPATH""src/\$file"
   done
 }
@@ -47,10 +66,30 @@ cd "\${HOME}/dotfiles/" && git checkout production &> /dev/null && git pull &> /
 # Dotfile installation end
 EOF
 }
-git checkout production && git pull &> /dev/null
+# 2. Render the new block only after the formatter imports successfully.
+if [ "${2:-}" != --update ]; then
+  git checkout production && git pull &> /dev/null || exit 1
+fi
 . "./src/bash/functions"
-imsg "Installing ${1}..."
-update_rc_file "$1"
+imsg "Installing ${1}..." || exit 1
+# 2.1 Follow an existing startup-file link and stage its replacement on the same filesystem.
+rc=$("$runtime/bin/python" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$rc") || exit 1
+replacement=$(mktemp "${rc}.XXXXXXXX") || exit 1
+trap 'rm -f "$replacement"' EXIT
+if [ -f "$rc" ]; then
+  cp -p "$rc" "$replacement" || exit 1
+fi
+if [ "${2:-}" = --update ]; then
+  # 2.2 Remove the old block from the staged copy only after checking both markers.
+  [ "$(grep -cx '# Dotfile installation start' "$rc")" = 1 ] || exit 1
+  [ "$(grep -cx '# Dotfile installation end' "$rc")" = 1 ] || exit 1
+  awk '/^# Dotfile installation start$/ {inside=1; next}
+       /^# Dotfile installation end$/ {if (!inside) exit 1; inside=0; next}
+       !inside {print}
+       END {if (inside) exit 1}' "$rc" > "$replacement" || exit 1
+fi
+update_rc_file "$1" >> "$replacement" || exit 1
+mv -f "$replacement" "$rc" || exit 1
 # Loop through all files in the bin directory and make them executable
 for file in "${HOME}"/dotfiles/bin/./*; do
   if [ -f "${file}" ]; then
