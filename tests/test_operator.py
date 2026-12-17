@@ -55,7 +55,7 @@ class InstalledDistribution:
         :raises subprocess.CalledProcessError: A distribution or install command failed.
         :raises OSError: The fixture cannot copy the manifest or launch an installer.
         """
-        # 1. Build the same tree the release manifest publishes.
+        # 1. Copy the files and directories listed in the release manifest.
         distribution = directory / "distribution"
         distribution.mkdir()
         self.home = directory / "seed"
@@ -69,7 +69,7 @@ class InstalledDistribution:
                 shutil.copytree(source, distribution / item)
             else:
                 shutil.copy2(source, distribution / item)
-        # 2. Keep every clone and update within the fixture's own Git origin.
+        # 2. Commit the fixture distribution locally and clone it into the seed home.
         env = {
             "HOME": str(self.home),
             "PATH": "/usr/bin:/bin",
@@ -95,7 +95,7 @@ class InstalledDistribution:
             subprocess.run(
                 command, cwd=distribution, env=env, check=True, capture_output=True
             )
-        # 3. Preserve the startup files written by the actual installer.
+        # 3. Run the installer for each shell available on the test host.
         self.shells = [shell for shell in ("bash", "zsh") if shutil.which(shell)]
         for shell in self.shells:
             (self.home / ("." + shell + "rc")).touch()
@@ -115,7 +115,7 @@ class InstalledDistribution:
         :rtype: None
         :raises OSError: The destination exists or the fixture cannot copy the installation.
         """
-        # 1. Include the installed shell startup files and their local update origin.
+        # 1. Copy the seed home, including its startup files and local Git configuration.
         shutil.copytree(self.home, home)
 
 
@@ -130,7 +130,7 @@ class Fixture(unittest.TestCase):
         :rtype: None
         :raises subprocess.CalledProcessError: The disposable distribution fails to install.
         """
-        # 1. Create the distribution once, then isolate each test's mutable copy.
+        # 1. Share one installed distribution across the class and register its cleanup.
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
         cls.distribution = InstalledDistribution(Path(temp.name).resolve())
@@ -143,7 +143,7 @@ class Fixture(unittest.TestCase):
         :raises AssertionError: A listener already owns the test account's socket.
         :raises subprocess.CalledProcessError: OpenSSH cannot create a test key.
         """
-        # 1. Create an unrelated checkout with a conflicting operator registration.
+        # 1. Register a conflicting operator task in the temporary working directory.
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
@@ -155,7 +155,7 @@ class Fixture(unittest.TestCase):
         handler = registry / "compose-task"
         handler.write_text("#!/bin/sh\ntouch intercepted\n")
         handler.chmod(0o755)
-        # 2. Refuse to contact an existing service on this account.
+        # 2. Stop the test if the account's listener socket already exists.
         self.address = Path("/tmp") / ("eci-dcpu-" + str(os.getuid())) / "service.sock"
         if self.address.exists():
             self.fail("Existing listener. Run tests on an isolated account.")
@@ -164,7 +164,7 @@ class Fixture(unittest.TestCase):
             "operators": {},
             "providers": {"demo": {"sha256": hashlib.sha256(PROVIDER).hexdigest()}},
         }
-        # 3. Provision independent homes and keys. Only listed clients receive grants.
+        # 3. Create separate client keys and grant access to Alice and Bob.
         for actor in ("host", "alice", "bob", "unknown"):
             home = self.homes[actor] = root / actor
             self.distribution.provision(home)
@@ -197,7 +197,7 @@ class Fixture(unittest.TestCase):
                         "demo": ["check", "status", "submit", "result", "recover"]
                     },
                 }
-        # 4. Pin the allowed provider bytes before starting any listener.
+        # 4. Write the provider and its policy, including the provider's SHA-256 digest.
         self.write(self.folder / "demo.py", PROVIDER)
         self.publish()
 
@@ -211,7 +211,7 @@ class Fixture(unittest.TestCase):
         :rtype: None
         :raises OSError: The fixture cannot write or protect the file.
         """
-        # 1. Match the owner's private-file contract after writing fixture bytes.
+        # 1. Write the bytes and restrict the file to owner read and write access.
         path.write_bytes(content)
         path.chmod(0o600)
 
@@ -222,7 +222,7 @@ class Fixture(unittest.TestCase):
         :rtype: None
         :raises OSError: The fixture cannot replace its policy file.
         """
-        # 1. Persist the current grants before the next signed request.
+        # 1. Write the current policy as private JSON in the host's operator directory.
         self.write(self.folder / "policy.json", json.dumps(self.policy).encode())
 
     def command(self, actor, *args, shell="bash"):
@@ -235,7 +235,7 @@ class Fixture(unittest.TestCase):
         :rtype: subprocess.Popen
         :raises OSError: The requested shell cannot start.
         """
-        # 1. Source the installed startup file and forward arguments without shell evaluation.
+        # 1. Source the actor's startup file and pass the arguments to the installed command.
         return subprocess.Popen(
             [
                 shell,
@@ -266,12 +266,12 @@ class Fixture(unittest.TestCase):
         :rtype: None
         :raises AssertionError: The listener fails to start cleanly or starts work on its own.
         """
-        # 1. Exercise the public start command from the unrelated directory.
+        # 1. Start the host listener from the unrelated working directory.
         self.server = self.command(
             "host", "start", shell="zsh" if shutil.which("zsh") else "bash"
         )
         self.addCleanup(self.stop, self.server)
-        # 2. Wait for readiness and confirm startup has no job side effects.
+        # 2. Check the listener's readiness message and the absence of provider run logs.
         line = self.server.stdout.readline().strip()
         if not line:
             self.fail(self.server.stderr.read())
@@ -305,7 +305,7 @@ class Fixture(unittest.TestCase):
         :raises AssertionError: The response violates the expected access or disclosure rules.
         :raises subprocess.TimeoutExpired: The client does not exit within the test window.
         """
-        # 1. Collect the shell result and check the public error boundary.
+        # 1. Check the exit status and look for private provider diagnostics in both streams.
         child = self.command(actor, verb, actor, "demo", job)
         output, error = child.communicate(timeout=12)
         self.assertEqual(child.returncode == 0, success, (output, error))
@@ -325,7 +325,7 @@ class Fixture(unittest.TestCase):
         :rtype: None
         :raises AssertionError: The worker failed to reach that state in time.
         """
-        # 1. Bound retries so a failed worker produces a useful test failure.
+        # 1. Poll the execution phase until it matches the expected value or the retries expire.
         for _ in range(20):
             if self.call(actor, "status", job)["execution"] == expected:
                 return
@@ -350,7 +350,7 @@ class Fixture(unittest.TestCase):
             self.assertEqual(self.call(actor, "result", name), "permitted")
             self.call(actor, "submit", name, False)
             self.call(actor, "recover", name, False)
-        # 2. Verify isolation across identities and precedence over the working directory.
+        # 2. Check the cross-identity denial and the conflicting task's marker file.
         self.call("alice", "result", "bob-one", False)
         self.assertFalse((self.cwd / "intercepted").exists())
 
@@ -362,7 +362,7 @@ class Fixture(unittest.TestCase):
         :raises AssertionError: An invalid request succeeds or recovery changes the run or
             deadline.
         """
-        # 1. Reject unknown or unauthorized jobs before creating work.
+        # 1. Submit invalid job names and request status with an unregistered identity.
         for name in ("../bad", "alice-denied", "alice-;id", "bob-one"):
             self.call("alice", "submit", name, False)
         self.call("unknown", "status", "unknown-one", False)
@@ -375,7 +375,7 @@ class Fixture(unittest.TestCase):
         runs = (self.folder / "alice-fail.runs").read_text().splitlines()
         self.assertEqual(len(runs), 2)
         self.assertEqual(runs[0], runs[1])
-        # 3. Reload expiration and revocation on subsequent requests.
+        # 3. Repeat the signed requests after the policy expires or revokes the operator's grant.
         self.policy["operators"]["alice"]["expires"] = 0
         del self.policy["operators"]["bob"]
         self.publish()
@@ -454,14 +454,14 @@ class OfflineOperator(Fixture):
         :rtype: None
         :raises ImportError: The fixture cannot load the operator module.
         """
-        # 1. Give the in-memory transport the same private configuration as a real server.
+        # 1. Load the service module alongside the fixture's installed client files.
         super().setUp()
         spec = importlib.util.spec_from_file_location(
             "operator_service", ROOT / "src/bash/operator_service.py"
         )
         self.api = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.api)
-        # 2. Bind this service instance to its own host and result directory.
+        # 2. Create the operator under the fixture's host home and set a private file mask.
         self.operator = self.api.Operator(self.homes["host"])
         self.addCleanup(os.umask, os.umask(0o077))
 
@@ -476,7 +476,7 @@ class OfflineOperator(Fixture):
         :rtype: tuple[dict, str]
         :raises ValueError: The handler fails to return a decodable JSON reply.
         """
-        # 1. Connect the real signing and verification paths through memory streams.
+        # 1. Capture the challenge and response bytes in memory.
         wire = io.BytesIO()
         reader = Mock()
 
@@ -489,7 +489,7 @@ class OfflineOperator(Fixture):
             :raises subprocess.CalledProcessError: OpenSSH cannot sign the original challenge.
             """
             nonlocal proof
-            # 1. Sign the server's issued challenge once and respect the reader's bound.
+            # 1. Sign the nonce and request once, then bound the encoded reply by the read limit.
             nonce = wire.getvalue().decode().strip()
             if proof is None:
                 signature = subprocess.check_output(
@@ -508,7 +508,7 @@ class OfflineOperator(Fixture):
                 proof = base64.b64encode(signature).decode()
             return (json.dumps([request, proof]).encode() + b"\n")[:limit]
 
-        # 2. Run one complete exchange and retain its proof for replay tests.
+        # 2. Pass the mock reader to the handler and return the decoded response and proof.
         reader.readline.side_effect = reply
         self.operator.handle(reader, wire, Mock())
         return json.loads(wire.getvalue().splitlines()[1]), proof
@@ -524,7 +524,7 @@ class OfflineOperator(Fixture):
         :rtype: object
         :raises AssertionError: The response violates the expected access or disclosure rules.
         """
-        # 1. Exercise authentication and require an opaque response on denial.
+        # 1. Compare the response with the expected outcome and check the denial payload.
         response, _ = self.exchange([verb, actor, "demo", job], actor)
         self.assertEqual(response["ok"], success, (actor, verb, job))
         if success:
@@ -544,7 +544,7 @@ class OfflineOperator(Fixture):
         response, proof = self.exchange(request, "alice")
         self.assertTrue(response["ok"])
         self.assertFalse(self.exchange(request, "alice", proof)[0]["ok"])
-        # 2. Change provider bytes after authorization and require a denial.
+        # 2. Append a newline to the pinned provider and repeat the status request.
         self.write(self.folder / "demo.py", PROVIDER + b"\n")
         self.call("alice", "status", "alice-one", False)
 
@@ -555,7 +555,7 @@ class OfflineOperator(Fixture):
         :rtype: None
         :raises AssertionError: A shell runs a local task or accepts the invalid operation.
         """
-        # 1. Invoke each installed startup file and check which command receives the request.
+        # 1. Run an invalid verb through each installed shell and check the local task marker.
         for shell in self.distribution.shells:
             with self.subTest(shell=shell):
                 process = self.command("alice", "bogus", shell=shell)
@@ -571,7 +571,7 @@ class OfflineOperator(Fixture):
         :rtype: None
         :raises AssertionError: A failed start loses the claim or permits late recovery.
         """
-        # 1. Interrupt worker startup after the server claims the job.
+        # 1. Raise an error at thread startup and inspect the surviving claim.
         api = self.api
         with patch.object(api.threading.Thread, "start", side_effect=OSError):
             self.call("alice", "submit", "alice-interrupted", False)
@@ -579,7 +579,7 @@ class OfflineOperator(Fixture):
         self.wait("alice", "alice-interrupted", "reconcile")
         claim = self.folder / "demo.alice-interrupted.claim"
         record = json.loads(claim.read_text())
-        # 2. Expire the original deadline and require recovery to stop.
+        # 2. Set the saved deadline in the past and check the recovery denial.
         record["deadline"] = 1
         claim.write_text(json.dumps(record))
         self.call("alice", "recover", "alice-interrupted", False)
@@ -591,14 +591,14 @@ class OfflineOperator(Fixture):
         :rtype: None
         :raises AssertionError: An unsafe grant succeeds or the corrected grant fails.
         """
-        # 1. Exercise the real signed status route with forbidden environment grants.
+        # 1. Request status with a provider policy that forwards each prohibited variable.
         for name in ("HOME", "PATH", "AWS_PROFILE"):
             with self.subTest(name=name):
                 self.operator.environment = {name: "untrusted"}
                 self.policy["providers"]["demo"]["environment"] = [name]
                 self.publish()
                 self.call("alice", "status", "alice-one", False)
-        # 2. Removing the grant restores access without restarting the service.
+        # 2. Remove the environment grants and repeat the request on the same listener.
         self.policy["providers"]["demo"]["environment"] = []
         self.publish()
         self.call("alice", "status", "alice-one")
@@ -611,7 +611,7 @@ class OfflineOperator(Fixture):
         :raises AssertionError: A fresh registry inherits active ownership or permits a
             duplicate.
         """
-        # 1. Hold a claimed job between acceptance and the worker's first state change.
+        # 1. Replace the worker thread with a mock and read the accepted job's phase.
         with patch.object(self.api.threading, "Thread") as thread:
             self.call("alice", "submit", "alice-pending")
             worker = thread.call_args.kwargs["args"][0]
@@ -619,7 +619,7 @@ class OfflineOperator(Fixture):
         self.assertEqual(
             self.call("alice", "status", "alice-pending")["execution"], "active"
         )
-        # 2. Open the same home through a new service and require reconciliation.
+        # 2. Load the same claim in another operator instance and check its recovery phase.
         self.operator = self.api.Operator(self.homes["host"])
         self.assertEqual(
             self.call("alice", "status", "alice-pending")["execution"], "reconcile"
@@ -633,7 +633,7 @@ class OfflineOperator(Fixture):
         :rtype: None
         :raises AssertionError: File contents change or unsafe transfers succeed.
         """
-        # 1. Publish a verified artifact under the run that owns it.
+        # 1. Write a fixture artifact in the claimed run's directory and compute its digest.
         run = "run"
         folder = self.folder / "demo" / "runs" / run
         folder.mkdir(parents=True)
@@ -641,14 +641,14 @@ class OfflineOperator(Fixture):
         (folder / "health.html").write_bytes(data)
         digest = hashlib.sha256(data).hexdigest()
         job = Mock(key=("demo", "alice-one"), record={"run": run})
-        # 2. Round-trip the bytes through the result manifest.
+        # 2. Read the transmitted manifest and compare the received file with the fixture bytes.
         wire = io.BytesIO()
         self.operator.artifacts.send(wire, job, {"artifacts": {"health.html": digest}})
         wire.seek(0)
         manifest = json.loads(wire.readline())["files"]
         output = self.operator.artifacts.receive(wire, manifest)
         self.assertEqual((Path(output) / "health.html").read_bytes(), data)
-        # 3. Refuse incomplete, modified or out-of-directory transfers.
+        # 3. Check rejection of truncated bytes, a digest mismatch and a parent-directory path.
         for bad in (b"short", b"x" * len(data)):
             with self.assertRaises(ValueError):
                 self.operator.artifacts.receive(io.BytesIO(bad), manifest)

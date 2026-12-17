@@ -37,7 +37,7 @@ class Installation:
         :returns: None.
         :rtype: None
         """
-        # 1. Keep each installation's policy, results and claims together.
+        # 1. Derive the operator directory from the account's home path.
         self.home = home
         self.root = home / ".eci-operator"
 
@@ -45,8 +45,8 @@ class Installation:
     def endpoint(uid):
         """Return the socket path for a numeric UID or reject an unsafe owner.
 
-        Create the directory for the current user only. Other accounts must find it
-        in place.
+        The service creates the directory when the requested UID matches the
+        process UID. It checks existing directories without changing their modes.
 
         :param int uid: The numeric user ID of the service owner.
         :returns: The socket path inside the owner's verified directory.
@@ -54,15 +54,18 @@ class Installation:
         :raises PermissionError: The directory has an unsafe owner, mode or file type.
         :raises OSError: The directory cannot be created or inspected.
         """
-        # 1. Only the owner can provision the traversable socket directory.
+        # 1. Build the socket directory path from the requested UID.
         folder = Path("/tmp") / ("eci-dcpu-" + str(uid))
+        # 2. Create the directory only if the requested UID matches the process UID.
         if uid == os.getuid():
             try:
+                # 2.1 Create the directory with mode 0700, then set mode 0711 for traversal.
                 folder.mkdir(mode=0o700)
                 folder.chmod(0o711)
             except FileExistsError:
+                # 2.2 Check the existing directory below without changing its permissions.
                 pass
-        # 2. Reject links and directories that another account can replace.
+        # 3. Reject links, non-directories, owner mismatches and group or other write access.
         if (
             folder.is_symlink()
             or not folder.is_dir()
@@ -84,7 +87,7 @@ class Installation:
             type.
         :raises OSError: The entry cannot be inspected.
         """
-        # 1. Inspect the directory entry itself before following any path.
+        # 1. Read the entry with lstat and check its owner, mode and file type.
         info = path.lstat()
         if (
             path.is_symlink()
@@ -108,7 +111,7 @@ class SignedRequest:
         :rtype: None
         :raises ValueError: The field count, verb or identifier syntax violates the protocol.
         """
-        # 1. The wire order is part of the signature contract.
+        # 1. Check the four fields, the allowed verbs and each identifier's syntax.
         if (
             not isinstance(request, list)
             or len(request) != 4
@@ -130,7 +133,7 @@ class SignedRequest:
         :returns: The compact UTF-8 JSON containing the challenge and all four fields.
         :rtype: bytes
         """
-        # 1. Use one canonical representation for both signing and verification.
+        # 1. Encode the challenge and ordered fields as compact UTF-8 JSON.
         return json.dumps([nonce, self.fields], separators=(",", ":")).encode()
 
     def sign(self, home, nonce):
@@ -143,7 +146,7 @@ class SignedRequest:
         :raises subprocess.SubprocessError: OpenSSH fails to sign or exceeds its time limit.
         :raises OSError: The signing executable cannot start.
         """
-        # 1. Use the named account key without accepting a caller-supplied path.
+        # 1. Call ssh-keygen with the actor's key and the protocol namespace.
         signature = subprocess.check_output(
             [
                 "/usr/bin/ssh-keygen",
@@ -158,7 +161,7 @@ class SignedRequest:
             timeout=9,
             stderr=subprocess.DEVNULL,
         )
-        # 2. Encode the detached signature for the single-line protocol.
+        # 2. Base64-encode the signature and append it to the request in one JSON line.
         message = [self.fields, base64.b64encode(signature).decode()]
         return json.dumps(message).encode() + b"\n"
 
@@ -183,14 +186,14 @@ class SignedRequest:
         :raises OSError: The host cannot read the policy or create temporary verification
             files.
         """
-        # 1. Reload policy for every connection so revocations take effect immediately.
+        # 1. Read the policy and check the actor's expiry and application grant.
         root = installation.root
         verb, actor, app, _ = self.fields
         policy = json.loads(installation.private(root / "policy.json").read_text())
         grant = policy["operators"][actor]
         if now >= grant["expires"] or verb not in grant["apps"][app]:
             raise PermissionError("Denied")
-        # 2. Trust only the key assigned to this actor in this policy.
+        # 2. Write the actor's Ed25519 key and decode the signature into temporary files.
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             signer = Path(tmp) / "signer"
             key = grant["key"]
@@ -199,6 +202,7 @@ class SignedRequest:
             signer.write_text(actor + " " + key + "\n")
             proof = Path(tmp) / "proof"
             proof.write_bytes(base64.b64decode(signature, validate=True))
+            # 3. Verify the signed challenge and request with the temporary signer file.
             subprocess.run(
                 [
                     "/usr/bin/ssh-keygen",
@@ -243,7 +247,7 @@ class Provider:
         :raises OSError: The host cannot read the provider file.
         :raises KeyError: The provider has no approved digest.
         """
-        # 1. Resolve only the authenticated application's configured package.
+        # 1. Read the configured script or zipapp and compare its SHA-256 with the policy.
         self.root = installation.root
         self.request = request
         app = request.app
@@ -251,7 +255,7 @@ class Provider:
         self.code = installation.private(self.root / (app + suffix)).read_bytes()
         if hashlib.sha256(self.code).hexdigest() != provider["sha256"]:
             raise PermissionError("Unrecognized provider")
-        # 2. Exclude credentials and loader overrides from inherited variables.
+        # 2. Set HOME and PATH, then filter the names in the provider's allowlist.
         self.env = {"HOME": str(installation.home), "PATH": "/usr/bin:/bin"}
         for name in provider.get("environment", []):
             if name in environment and re.fullmatch("[A-Z][A-Z0-9_]*", name):
@@ -278,7 +282,7 @@ class Provider:
         :raises subprocess.SubprocessError: The provider exits unsuccessfully or times out.
         :raises OSError: The host cannot stage or start the provider.
         """
-        # 1. Execute the verified snapshot in isolation without a shell.
+        # 1. Write the verified bytes to a temporary file and run Python in isolated mode.
         with tempfile.TemporaryFile(
             dir=self.root
         ) as output, tempfile.TemporaryDirectory(dir=self.root) as directory:
@@ -303,7 +307,7 @@ class Provider:
                 stderr=subprocess.DEVNULL,
                 check=True,
             )
-            # 2. Reserve half the response envelope for metadata.
+            # 2. Reject output larger than half the response limit before decoding the JSON.
             if output.tell() > LIMIT // 2:
                 raise ValueError("Oversized response")
             output.seek(0)
@@ -323,7 +327,7 @@ class JobRegistry:
         :returns: None.
         :rtype: None
         """
-        # 1. File claims outlive the listener. In-memory locks do not.
+        # 1. Create a mutex and an empty set of active job keys for this listener.
         self.installation = installation
         self.clock = clock
         self.lock = threading.Lock()
@@ -344,7 +348,7 @@ class JobRegistry:
         :raises OSError: The lock or durable reservation fails.
         :raises RuntimeError: The worker thread cannot start.
         """
-        # 1. Serialize the transition from a free job to an inherited file lock.
+        # 1. Check the active set under the mutex and request a nonblocking file lock.
         with self.lock:
             if job.key in self.active:
                 raise PermissionError("Active")
@@ -352,7 +356,7 @@ class JobRegistry:
             try:
                 fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 job.reserve(plan)
-                # 2. Register before spawning so a concurrent request cannot race us.
+                # 2. Add the job key to the active set and pass the open lock to the worker.
                 self.active.add(job.key)
                 threading.Thread(
                     target=job.execute, args=(worker,), daemon=True
@@ -379,7 +383,7 @@ class Job:
         :raises OSError: The existing claim is inaccessible or unsafe.
         :raises ValueError: The existing claim contains invalid JSON.
         """
-        # 1. Key claims by application and job, independently of the requesting actor.
+        # 1. Use the application and job names to locate the claim and state files.
         self.registry = registry
         self.provider = provider
         self.verb = request.verb
@@ -405,7 +409,7 @@ class Job:
         :raises PermissionError: Recovery lacks a matching, unfinished and unexpired claim.
         :raises OSError: The host cannot persist the claim or state.
         """
-        # 1. Only a new submission gets a UUID and a deadline.
+        # 1. Convert the approved minutes to seconds and assign the new UUID and deadline.
         if self.verb == "submit":
             self.record = {
                 "plan": plan,
@@ -416,7 +420,7 @@ class Job:
                 json.dump(self.record, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
-            # 1.1 Flush the directory entry before the worker can act.
+            # 1.1 Call fsync on the parent directory after flushing the new claim file.
             directory = os.open(self.claim.parent, os.O_RDONLY)
             try:
                 os.fsync(directory)
@@ -428,7 +432,7 @@ class Job:
             or self.record["deadline"] <= self.registry.clock()
         ):
             raise PermissionError("Invalid recovery")
-        # 2. Preserve an ambiguous outcome until the worker confirms completion.
+        # 2. Reject a finished job and mark any other reservation for reconciliation.
         if self.state.exists() and self.state.read_text() == "finished":
             raise PermissionError("Completed")
         self.state.write_text("reconcile")
@@ -445,7 +449,7 @@ class Job:
         :returns: None.
         :rtype: None
         """
-        # 1. Pass the lock to the child so a listener restart cannot duplicate work.
+        # 1. Pass the lock and the remaining seconds to the provider before the deadline.
         outcome = "reconcile"
         try:
             with worker:
@@ -455,10 +459,10 @@ class Job:
                     outcome = "finished"
                 self.state.write_text(outcome)
         except (OSError, ValueError, subprocess.SubprocessError):
-            # 1.1 The durable reservation already says reconcile on failure.
+            # 1.1 Leave the reconciliation marker in place if execution or the state write fails.
             pass
         finally:
-            # 2. Even a failed disk write must release in-memory ownership.
+            # 2. Remove the key from the active set under the registry mutex.
             with self.registry.lock:
                 self.registry.active.discard(self.key)
 
@@ -469,7 +473,7 @@ class Job:
         :rtype: str
         :raises OSError: The host cannot read an existing checkpoint.
         """
-        # 1. Prefer a live worker to a checkpoint that it might still update.
+        # 1. Check the active set before reading the saved phase or returning reconcile.
         with self.registry.lock:
             if self.key in self.registry.active:
                 return "active"
@@ -491,13 +495,13 @@ class Job:
         :raises OSError: The job cannot acquire a lock or reserve the requested work.
         :raises subprocess.SubprocessError: The provider fails or times out.
         """
-        # 1. Queries never reserve work or extend an existing deadline.
+        # 1. Send queries to the provider and add the local phase to a claimed job's status.
         if self.verb in ("status", "result", "check"):
             result = self.provider.invoke(self.verb, AUTH_TIMEOUT, self.record)
             if self.verb == "status" and self.record:
                 return {"provider": result, "execution": self._phase()}
             return result
-        # 2. Require a digest and an explicit duration of at most one year.
+        # 2. Validate the provider's SHA-256 digest and integer duration in minutes.
         plan = self.provider.invoke("authorize-" + self.verb, AUTH_TIMEOUT, self.record)
         minutes = plan["minutes"]
         if (
@@ -520,7 +524,7 @@ class Artifacts:
         :returns: None.
         :rtype: None
         """
-        # 1. Resolve both staging and publication under the same filesystem.
+        # 1. Store the root path for incoming files and completed result directories.
         self.root = root
 
     def send(self, stream, job, result):
@@ -539,7 +543,7 @@ class Artifacts:
         :raises ValueError: The manifest exceeds the protocol limit.
         :raises OSError: An artifact or transport operation fails.
         """
-        # 1. Check names, hashes and file types before advertising any bytes.
+        # 1. Check the run path, then collect the size and digest of each regular file.
         manifest = {}
         paths = {}
         root = self.root / job.key[0] / "runs" / job.record["run"]
@@ -556,7 +560,7 @@ class Artifacts:
                 raise PermissionError("Unsafe artifact")
             manifest[name] = [info.st_size, digest]
             paths[name] = path
-        # 2. Send sizes and digests first so the client can detect truncation.
+        # 2. Write the JSON manifest and stream the files in the same order.
         packet = json.dumps({"ok": True, "data": result, "files": manifest}).encode()
         if len(packet) >= LIMIT:
             raise ValueError("Oversized manifest")
@@ -578,7 +582,7 @@ class Artifacts:
         :raises ValueError: A name, length or checksum is invalid, or the transfer ends early.
         :raises OSError: Reading the stream or writing the local results fails.
         """
-        # 1. Fail closed on malformed sizes, short reads or mismatched checksums.
+        # 1. Stage each file and hash its bytes while counting down the declared size.
         with tempfile.TemporaryDirectory(dir=self.root) as staging:
             folder = Path(staging) / "results"
             folder.mkdir(mode=0o700)
@@ -600,7 +604,7 @@ class Artifacts:
                         size -= len(data)
                 if value.hexdigest() != digest:
                     raise ValueError("Artifact mismatch")
-            # 2. Return a new directory only after every file passes verification.
+            # 2. Rename the staging directory after the final checksum matches.
             target = self.root / ("results-" + secrets.token_hex(12))
             folder.rename(target)
             return str(target)
@@ -616,7 +620,7 @@ class Handler(socketserver.StreamRequestHandler):
         :rtype: None
         :raises OSError: The connection fails while exchanging the challenge or response.
         """
-        # 1. Share this listener's registry across its connection threads.
+        # 1. Pass both streams and the connected socket to the listener's operator.
         self.server.operator.handle(self.rfile, self.wfile, self.connection)
 
 
@@ -635,7 +639,7 @@ class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         :rtype: None
         :raises OSError: The socket cannot bind or start listening.
         """
-        # 1. Bound simultaneous SSH checks independently for each listener.
+        # 1. Create a bounded semaphore for this listener's connection threads.
         self.slots = threading.BoundedSemaphore(16)
         self.operator = operator
         super().__init__(str(address), Handler)
@@ -653,12 +657,12 @@ class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         :raises RuntimeError: The server cannot start a worker thread.
         :raises OSError: The server cannot shut down a rejected socket.
         """
-        # 1. Refuse overload before allocating another thread.
+        # 1. Close the socket if the semaphore has no free slot.
         if not self.slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
         try:
-            # 2. Transfer ownership of the slot only after threading succeeds.
+            # 2. Start the request thread and release the slot if startup fails.
             super().process_request(request, client_address)
         except Exception:
             self.slots.release()
@@ -676,7 +680,7 @@ class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         :rtype: None
         """
         try:
-            # 1. Release capacity on both normal and exceptional exits.
+            # 1. Run the parent handler and release the semaphore in the finally block.
             super().process_request_thread(request, client_address)
         finally:
             self.slots.release()
@@ -692,7 +696,7 @@ class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         :returns: None.
         :rtype: None
         """
-        # 1. Suppress the default traceback on the host terminal.
+        # 1. Return without calling the server's default traceback handler.
         return None
 
 
@@ -710,7 +714,7 @@ class Operator:
         :returns: None.
         :rtype: None
         """
-        # 1. Keep the host and each independent client isolated.
+        # 1. Create the account's storage, job registry and artifact handler.
         self.installation = Installation(home)
         self.root = self.installation.root
         self.environment = os.environ if environment is None else environment
@@ -731,13 +735,13 @@ class Operator:
         :rtype: None
         :raises OSError: The challenge or final response cannot reach the peer.
         """
-        # 1. Issue a fresh challenge before reading a bounded request.
+        # 1. Write a random challenge and read one length-limited JSON line.
         connection.settimeout(10)
         nonce = secrets.token_hex(32)
         writer.write(nonce.encode() + b"\n")
         try:
             request, signature = json.loads(reader.readline(4096))
-            # 2. Authenticate before constructing any provider or reading any claim.
+            # 2. Verify the signature and grant before loading the provider and claim.
             signed = SignedRequest(request)
             grant = signed.authenticate(
                 self.installation, nonce, signature, self.jobs.clock()
@@ -762,7 +766,7 @@ class Operator:
             OSError,
             subprocess.SubprocessError,
         ):
-            # 3. Keep private diagnostics out of the signed client protocol.
+            # 3. Replace the exception details with a single false status flag.
             response = {"ok": False}
         writer.write(json.dumps(response).encode() + b"\n")
 
@@ -777,14 +781,14 @@ class Operator:
         :raises OSError: The policy, listener lock or socket is unavailable.
         :raises KeyboardInterrupt: The foreground operator interrupts the listener.
         """
-        # 1. Acquire ownership before replacing a stale socket.
+        # 1. Acquire the listener's file lock before unlinking an existing socket.
         address = self.installation.endpoint(os.getuid())
         self.installation.private(self.root / "policy.json")
         with (address.parent / "listener.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if address.is_socket():
                 address.unlink()
-            # 2. Serve only incoming requests and remove the socket on shutdown.
+            # 2. Bind the socket, serve requests and unlink the socket on exit.
             with Service(address, self) as service:
                 address.chmod(0o622)
                 try:
@@ -809,7 +813,7 @@ class Operator:
         :raises OSError: A configuration file, socket or result directory is unavailable.
         :raises subprocess.SubprocessError: OpenSSH fails to sign the request.
         """
-        # 1. Validate local identifiers before connecting to the provisioned UID.
+        # 1. Read the host UID and compare it with the socket owner's UID.
         signed = SignedRequest(request)
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(AUTH_TIMEOUT + 20)
@@ -822,7 +826,7 @@ class Operator:
             nonce = stream.readline(66).decode().strip()
             if not re.fullmatch("[0-9a-f]{64}", nonce):
                 raise ValueError("Invalid challenge")
-            # 2. Respond only to a well-formed challenge from the trusted socket.
+            # 2. Sign the challenge and send the request as a single JSON line.
             connection.sendall(signed.sign(self.installation.home, nonce))
             response = json.loads(stream.readline(LIMIT))
             if not response["ok"]:
@@ -846,12 +850,12 @@ class Operator:
         :raises SystemExit: An interrupt exits with status 130. Handled request failures exit
             with a redacted message.
         """
-        # 1. Protect newly created policy state before serving or connecting.
+        # 1. Set the umask to 0077 and check the operator directory's ownership and mode.
         os.umask(0o077)
         try:
             self.root.mkdir(mode=0o700, exist_ok=True)
             self.installation.private(self.root)
-            # 2. Only the exact start command may bind a listener.
+            # 2. Start the listener for ["start"] and pass all other arguments to the client.
             if args == ["start"]:
                 self.serve()
             else:

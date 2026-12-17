@@ -304,13 +304,13 @@ _eci_run_compose() {
 }
 
 dcpu() {
-  # 1. Dispatch the installed operator before consulting the working directory.
+  # 1. Strip the operator argument and run the installed script with isolated Python.
   if [[ "${1:-}" == operator ]]; then
     shift
     /usr/bin/python3 -I "$HOME/dotfiles/src/bash/operator_service.py" "$@"
     return $?
   fi
-  # 2. Preserve the existing Compose task and its exit status for every other name.
+  # 2. Forward all other arguments to the Compose up handler.
   _eci_compose up "$@"
 }
 dcpd() { _eci_compose down "${1:-}"; }
