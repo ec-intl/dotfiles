@@ -48,8 +48,8 @@ class InstalledDistribution:
     def __init__(self, directory):
         """Install the release manifest in a disposable home.
 
-        :param directory: Empty fixture directory that also holds the local Git origin.
-        :type directory: pathlib.Path
+        :param pathlib.Path directory: The empty fixture directory that also holds the local
+            Git origin.
         :returns: None.
         :rtype: None
         :raises subprocess.CalledProcessError: A distribution or install command failed.
@@ -110,8 +110,7 @@ class InstalledDistribution:
     def provision(self, home):
         """Give each test identity an independent copy of the clean installation.
 
-        :param home: New private fixture home for a client or the host.
-        :type home: pathlib.Path
+        :param pathlib.Path home: The new private fixture home for a client or the host.
         :returns: None.
         :rtype: None
         :raises OSError: The destination exists or the fixture cannot copy the installation.
@@ -206,10 +205,8 @@ class Fixture(unittest.TestCase):
     def write(path, content):
         """Set private modes even when test runners use a permissive umask.
 
-        :param path: Destination policy or provider file.
-        :type path: pathlib.Path
-        :param content: Exact bytes to publish.
-        :type content: bytes
+        :param pathlib.Path path: The destination policy or provider file.
+        :param bytes content: The exact bytes to publish.
         :returns: None.
         :rtype: None
         :raises OSError: The fixture cannot write or protect the file.
@@ -231,13 +228,10 @@ class Fixture(unittest.TestCase):
     def command(self, actor, *args, shell="bash"):
         """Start a fresh shell outside the distribution with a hostile local task.
 
-        :param actor: Identity whose installed startup file to source.
-        :type actor: str
-        :param args: Arguments following the public operator command.
-        :type args: tuple[str, ...]
-        :param shell: Shell executable. The fixture uses Bash by default.
-        :type shell: str
-        :returns: Running child with stdout and stderr available to the caller.
+        :param str actor: The account whose shell startup file the test loads.
+        :param tuple[str, ...] args: The arguments following the public operator command.
+        :param str shell: The shell executable. The fixture uses Bash by default.
+        :returns: The running child process with stdout and stderr available to the caller.
         :rtype: subprocess.Popen
         :raises OSError: The requested shell cannot start.
         """
@@ -288,8 +282,8 @@ class Fixture(unittest.TestCase):
     def stop(process):
         """Stop only this fixture's foreground listener.
 
-        :param process: Listener and independent process group created by this test.
-        :type process: subprocess.Popen
+        :param subprocess.Popen process: The listener and independent process group created by
+            this test.
         :returns: None.
         :rtype: None
         :raises subprocess.TimeoutExpired: The listener failed to exit.
@@ -302,15 +296,11 @@ class Fixture(unittest.TestCase):
     def call(self, actor, verb, job, success=True):
         """Assert status and preserve only permitted response JSON.
 
-        :param actor: Client identity and owner of its signing key.
-        :type actor: str
-        :param verb: Public operation to request.
-        :type verb: str
-        :param job: Target job name.
-        :type job: str
-        :param success: Expect a zero exit status by default. Pass False for denial.
-        :type success: bool
-        :returns: Decoded success response or None after an expected denial.
+        :param str actor: The client identity and owner of its signing key.
+        :param str verb: The public operation to request.
+        :param str job: The target job name.
+        :param bool success: Expect a zero exit status by default. Pass False for denial.
+        :returns: The decoded success response or None after an expected denial.
         :rtype: object
         :raises AssertionError: The response violates the expected access or disclosure rules.
         :raises subprocess.TimeoutExpired: The client does not exit within the test window.
@@ -328,12 +318,9 @@ class Fixture(unittest.TestCase):
     def wait(self, actor, job, expected):
         """Poll the signed status endpoint until a deterministic state transition.
 
-        :param actor: Authorized client polling its own work.
-        :type actor: str
-        :param job: Name of the submitted job.
-        :type job: str
-        :param expected: Execution state that ends the wait.
-        :type expected: str
+        :param str actor: The authorized client polling its own work.
+        :param str job: The name of the submitted job.
+        :param str expected: The execution state that ends the wait.
         :returns: None.
         :rtype: None
         :raises AssertionError: The worker failed to reach that state in time.
@@ -481,13 +468,11 @@ class OfflineOperator(Fixture):
     def exchange(self, request, signer, proof=None):
         """Sign the actual challenge and send exactly one in-memory request.
 
-        :param request: Verb, actor, application and job in wire order.
-        :type request: list[str]
-        :param signer: Fixture identity that holds the signing key.
-        :type signer: str
-        :param proof: Earlier signature to replay. By default, sign the new challenge.
-        :type proof: str or None
-        :returns: Response object and signature used for this exchange.
+        :param list[str] request: The verb, actor, application and job in wire order.
+        :param str signer: The fixture identity that holds the signing key.
+        :param str or None proof: An earlier signature to replay. By default, sign the new
+            challenge.
+        :returns: The response object and signature used for this exchange.
         :rtype: tuple[dict, str]
         :raises ValueError: The handler fails to return a decodable JSON reply.
         """
@@ -498,8 +483,7 @@ class OfflineOperator(Fixture):
         def reply(limit):
             """Sign the issued challenge or replay an earlier proof.
 
-            :param limit: Maximum line size accepted by the handler.
-            :type limit: int
+            :param int limit: The maximum line size accepted by the handler.
             :returns: One bounded JSON request line.
             :rtype: bytes
             :raises subprocess.CalledProcessError: OpenSSH cannot sign the original challenge.
@@ -532,15 +516,11 @@ class OfflineOperator(Fixture):
     def call(self, actor, verb, job, success=True):
         """Assert the signed request outcome and redact failed responses.
 
-        :param actor: Identity that signs the request.
-        :type actor: str
-        :param verb: Requested operation.
-        :type verb: str
-        :param job: Requested job name.
-        :type job: str
-        :param success: Expect approval by default. Pass False to verify denial.
-        :type success: bool
-        :returns: Permitted data, or None for a verified denial.
+        :param str actor: The identity that signs the request.
+        :param str verb: The requested operation.
+        :param str job: The requested job name.
+        :param bool success: Expect approval by default. Pass False to verify denial.
+        :returns: The permitted data, or None for a verified denial.
         :rtype: object
         :raises AssertionError: The response violates the expected access or disclosure rules.
         """

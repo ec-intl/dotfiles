@@ -33,8 +33,7 @@ class Installation:
     def __init__(self, home):
         """Bind the account's home path without touching its files.
 
-        :param home: Home directory of the local account.
-        :type home: pathlib.Path
+        :param pathlib.Path home: The home directory of the local account.
         :returns: None.
         :rtype: None
         """
@@ -49,9 +48,8 @@ class Installation:
         Create the directory for the current user only. Other accounts must find it
         in place.
 
-        :param uid: Numeric user ID of the service owner.
-        :type uid: int
-        :returns: Socket path inside the owner's verified directory.
+        :param int uid: The numeric user ID of the service owner.
+        :returns: The socket path inside the owner's verified directory.
         :rtype: pathlib.Path
         :raises PermissionError: The directory has an unsafe owner, mode or file type.
         :raises OSError: The directory cannot be created or inspected.
@@ -78,8 +76,8 @@ class Installation:
     def private(path):
         """Return the path or raise PermissionError for shared or foreign files.
 
-        :param path: Existing file or directory to inspect without following a final link.
-        :type path: pathlib.Path
+        :param pathlib.Path path: The existing file or directory to inspect without following a
+            final link.
         :returns: The original path after the ownership and mode checks.
         :rtype: pathlib.Path
         :raises PermissionError: The entry is shared, foreign, linked or of an unsupported
@@ -104,8 +102,8 @@ class SignedRequest:
     def __init__(self, request):
         """Reject unsafe identifiers before constructing paths or signing bytes.
 
-        :param request: Operation, identity, application and job name, in wire order.
-        :type request: list[str]
+        :param list[str] request: The operation, identity, application and job name, in wire
+            order.
         :returns: None.
         :rtype: None
         :raises ValueError: The field count, verb or identifier syntax violates the protocol.
@@ -128,9 +126,8 @@ class SignedRequest:
     def _payload(self, nonce):
         """Return the exact bytes covered by a challenge and all four request fields.
 
-        :param nonce: Fresh challenge from the listener for this connection.
-        :type nonce: str
-        :returns: Compact UTF-8 JSON containing the challenge and all four fields.
+        :param str nonce: The fresh challenge from the listener for this connection.
+        :returns: The compact UTF-8 JSON containing the challenge and all four fields.
         :rtype: bytes
         """
         # 1. Use one canonical representation for both signing and verification.
@@ -139,11 +136,9 @@ class SignedRequest:
     def sign(self, home, nonce):
         """Return the signed request line or propagate a failed SSH signing attempt.
 
-        :param home: Home directory of the local account.
-        :type home: pathlib.Path
-        :param nonce: Fresh challenge from the listener for this connection.
-        :type nonce: str
-        :returns: Newline-terminated JSON with the request and its Base64 signature.
+        :param pathlib.Path home: The home directory of the local account.
+        :param str nonce: The fresh challenge from the listener for this connection.
+        :returns: A newline-terminated JSON message with the request and its Base64 signature.
         :rtype: bytes
         :raises subprocess.SubprocessError: OpenSSH fails to sign or exceeds its time limit.
         :raises OSError: The signing executable cannot start.
@@ -173,15 +168,12 @@ class SignedRequest:
         Read the policy on each request and remove the temporary signer and proof
         files after verification.
 
-        :param installation: Private storage and ownership checks for the host account.
-        :type installation: Installation
-        :param nonce: Fresh challenge from the listener for this connection.
-        :type nonce: str
-        :param signature: Base64 representation of the detached SSH signature.
-        :type signature: str
-        :param now: Current time in Unix seconds for the expiry check.
-        :type now: float
-        :returns: Provider settings from the policy for this application.
+        :param Installation installation: The installation that checks the host account's
+            private files.
+        :param str nonce: The fresh challenge from the listener for this connection.
+        :param str signature: The Base64 encoding of the detached SSH signature.
+        :param float now: The current time in Unix seconds for the expiry check.
+        :returns: The provider settings from the policy for this application.
         :rtype: dict
         :raises KeyError: The policy lacks the identity, application or a required field.
         :raises PermissionError: The policy file is unsafe or the grant has expired or
@@ -237,14 +229,14 @@ class Provider:
     def __init__(self, installation, request, provider, environment):
         """Pin the approved provider bytes and filter the host environment or deny access.
 
-        :param installation: Private storage and ownership checks for the host account.
-        :type installation: Installation
-        :param request: Validated operator request for this application and job.
-        :type request: SignedRequest
-        :param provider: Provider format, approved SHA-256 and optional environment allowlist.
-        :type provider: dict
-        :param environment: Host variables available for explicit forwarding.
-        :type environment: collections.abc.Mapping
+        :param Installation installation: The installation that checks the host account's
+            private files.
+        :param SignedRequest request: The validated operator request for this application and
+            job.
+        :param dict provider: The provider format, approved SHA-256 and optional environment
+            allowlist.
+        :param collections.abc.Mapping environment: The host variables available for explicit
+            forwarding.
         :returns: None.
         :rtype: None
         :raises PermissionError: The file, digest or requested environment violates policy.
@@ -275,15 +267,12 @@ class Provider:
         Run the verified copy in an isolated interpreter. The caller retains
         ownership of the optional lock file.
 
-        :param verb: Provider operation or authorization probe.
-        :type verb: str
-        :param timeout: Maximum subprocess runtime in seconds.
-        :type timeout: int or float
-        :param record: Existing job claim, or None before reservation.
-        :type record: dict or None
-        :param worker: Open job lock, or None for queries and authorization probes.
-        :type worker: typing.TextIO or None
-        :returns: Decoded JSON value from the provider's standard output.
+        :param str verb: The provider operation or authorization probe.
+        :param int or float timeout: The maximum subprocess runtime in seconds.
+        :param dict or None record: The existing job claim, or None before reservation.
+        :param typing.TextIO or None worker: The open lock file object, or None for queries and
+            authorization probes.
+        :returns: The decoded JSON value from the provider's standard output.
         :rtype: object
         :raises ValueError: The response exceeds the size limit or contains invalid JSON.
         :raises subprocess.SubprocessError: The provider exits unsuccessfully or times out.
@@ -327,10 +316,10 @@ class JobRegistry:
     def __init__(self, installation, clock):
         """Create an empty registry using a callable clock in epoch seconds.
 
-        :param installation: Private storage and ownership checks for the host account.
-        :type installation: Installation
-        :param clock: Clock returning seconds since the Unix epoch.
-        :type clock: collections.abc.Callable
+        :param Installation installation: The installation that checks the host account's
+            private files.
+        :param collections.abc.Callable clock: The clock returning seconds since the Unix
+            epoch.
         :returns: None.
         :rtype: None
         """
@@ -346,11 +335,9 @@ class JobRegistry:
         Transfer the lock to the worker on success. A failed start releases the lock
         but retains any durable claim.
 
-        :param job: Job to reserve and hand to the worker thread.
-        :type job: Job
-        :param plan: Provider authorization containing minutes and the plan digest.
-        :type plan: dict
-        :returns: Local acceptance after the thread starts. Completion requires a status
+        :param Job job: The job to reserve and hand to the worker thread.
+        :param dict plan: The provider authorization containing minutes and the plan digest.
+        :returns: The local acceptance receipt after the thread starts. Completion requires a status
             check.
         :rtype: dict
         :raises PermissionError: The job is active or recovery is invalid.
@@ -383,12 +370,10 @@ class Job:
     def __init__(self, registry, request, provider):
         """Load the existing private claim, if any, for this verified provider.
 
-        :param registry: Listener registry that tracks active workers.
-        :type registry: JobRegistry
-        :param request: Validated operator request for this application and job.
-        :type request: SignedRequest
-        :param provider: Verified application runner for this request.
-        :type provider: Provider
+        :param JobRegistry registry: The listener registry that tracks active workers.
+        :param SignedRequest request: The validated operator request for this application and
+            job.
+        :param Provider provider: The verified application runner for this request.
         :returns: None.
         :rtype: None
         :raises OSError: The existing claim is inaccessible or unsafe.
@@ -413,8 +398,7 @@ class Job:
         deadline. Recovery retains both. Mark the job for reconciliation before
         starting the worker.
 
-        :param plan: Approved duration in minutes and SHA-256 plan digest.
-        :type plan: dict
+        :param dict plan: The approved duration in minutes and SHA-256 plan digest.
         :returns: None.
         :rtype: None
         :raises FileExistsError: Another submission already owns this job.
@@ -456,8 +440,8 @@ class Job:
         leaves the job subject to reconciliation. Always release its in-memory
         registration.
 
-        :param worker: Open file holding the exclusive job lock. This method closes it.
-        :type worker: typing.TextIO
+        :param typing.TextIO worker: The open file object holding the exclusive job lock. This
+            method closes it.
         :returns: None.
         :rtype: None
         """
@@ -499,7 +483,7 @@ class Job:
         Queries leave the claim unchanged. Submission and recovery require a separate
         authorization before the registry starts a worker.
 
-        :returns: Provider JSON, status with the local phase, or a local acceptance receipt.
+        :returns: The provider response, the job status or the local acceptance receipt.
         :rtype: object
         :raises KeyError: The provider omitted a required plan field.
         :raises TypeError: The plan does not have the expected JSON types.
@@ -532,8 +516,7 @@ class Artifacts:
     def __init__(self, root):
         """Use the account's private operator directory for all transfers.
 
-        :param root: Private operator directory for the local account.
-        :type root: pathlib.Path
+        :param pathlib.Path root: The private operator directory for the local account.
         :returns: None.
         :rtype: None
         """
@@ -546,12 +529,10 @@ class Artifacts:
         Write the manifest first, then the file contents in manifest order. The
         receiving client verifies the hashes.
 
-        :param stream: Binary output stream for the current connection.
-        :type stream: typing.BinaryIO
-        :param job: Claimed job that owns the run directory.
-        :type job: Job
-        :param result: Provider result mapping permitted artifact names to SHA-256 digests.
-        :type result: dict
+        :param typing.BinaryIO stream: The caller's binary output stream for this connection.
+        :param Job job: The claimed job that owns the run directory.
+        :param dict result: The provider result mapping permitted artifact names to SHA-256
+            digests.
         :returns: None.
         :rtype: None
         :raises PermissionError: An artifact path, file type, link count or digest is unsafe.
@@ -590,11 +571,9 @@ class Artifacts:
         Stage all files privately. Publish the directory only after the entire
         transfer passes verification.
 
-        :param stream: Binary input stream for the current connection.
-        :type stream: typing.BinaryIO
-        :param manifest: File names mapped to byte counts and expected SHA-256 digests.
-        :type manifest: dict
-        :returns: Path to the newly published private result directory.
+        :param typing.BinaryIO stream: The caller's binary input stream for this connection.
+        :param dict manifest: The mapping from file names to byte counts and SHA-256 digests.
+        :returns: The path to the newly published private result directory.
         :rtype: str
         :raises ValueError: A name, length or checksum is invalid, or the transfer ends early.
         :raises OSError: Reading the stream or writing the local results fails.
@@ -649,10 +628,9 @@ class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     def __init__(self, address, operator):
         """Bind a Unix socket for this operator or propagate the bind error.
 
-        :param address: Listener socket path in the verified owner directory.
-        :type address: pathlib.Path
-        :param operator: Account service shared by this listener's request threads.
-        :type operator: Operator
+        :param pathlib.Path address: The listener socket path in the verified owner directory.
+        :param Operator operator: The account service shared by this listener's request
+            threads.
         :returns: None.
         :rtype: None
         :raises OSError: The socket cannot bind or start listening.
@@ -668,10 +646,8 @@ class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         Close the socket on overload. Otherwise let the worker release the reserved
         connection slot.
 
-        :param request: Connected Unix socket for this request.
-        :type request: socket.socket
-        :param client_address: Unix peer address supplied by the socket server.
-        :type client_address: str or bytes
+        :param socket.socket request: The connected Unix socket for this request.
+        :param str or bytes client_address: The Unix peer address from the socket server.
         :returns: None.
         :rtype: None
         :raises RuntimeError: The server cannot start a worker thread.
@@ -694,10 +670,8 @@ class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         Delegate the exchange and socket shutdown to the server. Release the reserved
         slot even when request handling fails.
 
-        :param request: Connected Unix socket for this request.
-        :type request: socket.socket
-        :param client_address: Unix peer address supplied by the socket server.
-        :type client_address: str or bytes
+        :param socket.socket request: The connected Unix socket for this request.
+        :param str or bytes client_address: The Unix peer address from the socket server.
         :returns: None.
         :rtype: None
         """
@@ -713,10 +687,8 @@ class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         Suppress the default traceback to keep the caller's private data off the host
         terminal.
 
-        :param request: Connected Unix socket for this request.
-        :type request: socket.socket
-        :param client_address: Unix peer address supplied by the socket server.
-        :type client_address: str or bytes
+        :param socket.socket request: The connected Unix socket for this request.
+        :param str or bytes client_address: The Unix peer address from the socket server.
         :returns: None.
         :rtype: None
         """
@@ -730,12 +702,11 @@ class Operator:
     def __init__(self, home, clock=time.time, environment=None):
         """Bind the home path, seconds clock and optional host environment for this session.
 
-        :param home: Home directory of the local account.
-        :type home: pathlib.Path
-        :param clock: Clock returning Unix seconds. Defaults to the system clock.
-        :type clock: collections.abc.Callable
-        :param environment: Host variables to filter. None selects the process environment.
-        :type environment: collections.abc.Mapping or None
+        :param pathlib.Path home: The home directory of the local account.
+        :param collections.abc.Callable clock: The clock returning Unix seconds. Defaults to
+            the system clock.
+        :param collections.abc.Mapping or None environment: The host variables to filter. None
+            selects the process environment.
         :returns: None.
         :rtype: None
         """
@@ -753,12 +724,9 @@ class Operator:
         protocol, policy and provider failures through a denial without private
         diagnostics.
 
-        :param reader: Binary input stream for the current connection.
-        :type reader: typing.BinaryIO
-        :param writer: Binary output stream for the current connection.
-        :type writer: typing.BinaryIO
-        :param connection: Connected Unix socket for this request.
-        :type connection: socket.socket
+        :param typing.BinaryIO reader: The caller's binary input stream for this connection.
+        :param typing.BinaryIO writer: The caller's binary output stream for this connection.
+        :param socket.socket connection: The connected Unix socket for this request.
         :returns: None.
         :rtype: None
         :raises OSError: The challenge or final response cannot reach the peer.
@@ -831,8 +799,8 @@ class Operator:
         Sign the challenge with the selected account key and save any verified
         artifacts before printing the response.
 
-        :param request: Operation, identity, application and job name, in wire order.
-        :type request: list[str]
+        :param list[str] request: The operation, identity, application and job name, in wire
+            order.
         :returns: None.
         :rtype: None
         :raises PermissionError: The host identity is unsafe or the listener rejects the
@@ -871,8 +839,8 @@ class Operator:
         Set a private process umask and prepare the account directory. Only the
         single argument start opens a listener.
 
-        :param args: Arguments following the operator command, without the executable name.
-        :type args: list[str]
+        :param list[str] args: The arguments following the operator command, without the
+            executable name.
         :returns: None.
         :rtype: None
         :raises SystemExit: An interrupt exits with status 130. Handled request failures exit
