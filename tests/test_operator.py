@@ -13,8 +13,8 @@ import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PROVIDER = b"""
@@ -170,11 +170,7 @@ class Fixture(unittest.TestCase):
             time.sleep(0.05)
         self.fail(expected)
 
-
-class Requests:
-    """Share exact behavioral expectations across unit and transport tests."""
-
-    def test_successive(self):
+    def check_successive(self):
         """Two identities work independently with no session relay or restart."""
         for actor in ("alice", "bob"):
             name = actor + "-one"
@@ -188,7 +184,7 @@ class Requests:
         self.call("alice", "result", "bob-one", False)
         self.assertFalse((self.cwd / "intercepted").exists())
 
-    def test_denials_and_recovery(self):
+    def check_denials_and_recovery(self):
         """Reject unapproved work and recover only the same execution."""
         for name in ("../bad", "alice-denied", "alice-;id", "bob-one"):
             self.call("alice", "submit", name, False)
@@ -208,8 +204,11 @@ class Requests:
         self.call("bob", "status", "bob-one", False)
 
 
-class InstalledOperator(Requests, Fixture):
+class InstalledOperator(Fixture):
     """Exercise the real listener with independent clients on an isolated host."""
+
+    test_successive = Fixture.check_successive
+    test_denials_and_recovery = Fixture.check_denials_and_recovery
 
     def setUp(self):
         """Provide the signed client fixture and actual listener."""
@@ -248,8 +247,11 @@ class InstalledOperator(Requests, Fixture):
                     self.assertEqual(json.loads(stream.readline())["ok"], first)
 
 
-class OfflineOperator(Requests, Fixture):
+class OfflineOperator(Fixture):
     """Use real Ed25519 proofs and provider processes without a socket bind."""
+
+    test_successive = Fixture.check_successive
+    test_denials_and_recovery = Fixture.check_denials_and_recovery
 
     def setUp(self):
         """Load a new isolated handler against the temporary policy."""
