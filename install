@@ -17,13 +17,13 @@ raise SystemExit(version("ptcolors") != "1.2.0")' 2>/dev/null; then
     'ptcolors==1.2.0' 'regex==2026.1.15' 'wcwidth==0.9.6' || exit 1
 fi
 ident=$(grep "Dotfile installation" < "${HOME}/.${1}rc" | wc -c)
-if [ "$ident" -gt 0 ]; then
+if [ "$ident" -gt 0 ] && [ "${2:-}" != --update ]; then
   . "./src/bash/functions"
-  wmsg "Dotfiles are already installed. Delete the existing installation and try again."
+  wmsg "Dotfiles are already installed. Run ./update $1."
   exit 1
 fi
 update_rc_file() {
-cat <<EOF >> "${HOME}/.${1}rc"
+cat <<EOF
 # Dotfile installation start
 # Source dotfiles_dirs
 source "\${HOME}/dotfiles/src/bash/functions"
@@ -58,10 +58,28 @@ cd "\${HOME}/dotfiles/" && git checkout production &> /dev/null && git pull &> /
 # Dotfile installation end
 EOF
 }
-git checkout production && git pull &> /dev/null
+# 2. Render the new block only after the formatter imports successfully.
+if [ "${2:-}" != --update ]; then
+  git checkout production && git pull &> /dev/null || exit 1
+fi
 . "./src/bash/functions"
-imsg "Installing ${1}..."
-update_rc_file "$1"
+imsg "Installing ${1}..." || exit 1
+rc="${HOME}/.${1}rc"
+if [ "${2:-}" = --update ]; then
+  # 2.1 Keep the existing startup file until both markers and the replacement are ready.
+  [ "$(grep -cx '# Dotfile installation start' "$rc")" = 1 ] || exit 1
+  [ "$(grep -cx '# Dotfile installation end' "$rc")" = 1 ] || exit 1
+  replacement=$(mktemp "${rc}.XXXXXXXX") || exit 1
+  trap 'rm -f "$replacement"' EXIT
+  awk '/^# Dotfile installation start$/ {inside=1; next}
+       /^# Dotfile installation end$/ {if (!inside) exit 1; inside=0; next}
+       !inside {print}
+       END {if (inside) exit 1}' "$rc" > "$replacement" || exit 1
+  update_rc_file "$1" >> "$replacement" || exit 1
+  cat "$replacement" > "$rc" || exit 1
+else
+  update_rc_file "$1" >> "$rc" || exit 1
+fi
 # Loop through all files in the bin directory and make them executable
 for file in "${HOME}"/dotfiles/bin/./*; do
   if [ -f "${file}" ]; then

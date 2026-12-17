@@ -558,6 +558,51 @@ class OfflineOperator(Fixture):
         self.write(self.folder / "demo.py", PROVIDER + b"\n")
         self.call("alice", "status", "alice-one", False)
 
+    def test_upgrade(self):
+        """Check that a failed runtime setup leaves the existing shell configuration intact.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: An update hides failure or loses the existing startup block.
+        :raises OSError: The fixture cannot write the shell configuration or run the updater.
+        """
+        # 1. Remove only this account's interpreter link and prevent package downloads.
+        home = self.homes["alice"]
+        runtime = home / ".local"
+        runtime.unlink()
+        rc = home / ".bashrc"
+        old = (
+            "# local preference\n# Dotfile installation start\n"
+            "# old\n# Dotfile installation end\n"
+        )
+        rc.write_text(old)
+        env = {
+            "HOME": str(home),
+            "PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin",
+            "PIP_NO_INDEX": "1",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        command = ["bash", "update", "bash"]
+        result = subprocess.run(
+            command, cwd=home / "dotfiles", env=env, capture_output=True
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(rc.read_text(), old)
+        # 2. Restore the isolated runtime and run the update twice.
+        if runtime.exists():
+            shutil.rmtree(runtime)
+        runtime.symlink_to(self.distribution.home / ".local", target_is_directory=True)
+        for _ in range(2):
+            result = subprocess.run(
+                command, cwd=home / "dotfiles", env=env, capture_output=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            updated = rc.read_text()
+            self.assertTrue(updated.startswith("# local preference\n"))
+            self.assertEqual(updated.count("# Dotfile installation start"), 1)
+            self.assertIn("print_utilities.sh", updated)
+
     def test_installed_messages(self):
         """Check the shell helpers outside the checkout with an isolated home.
 
