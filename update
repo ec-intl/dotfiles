@@ -15,18 +15,6 @@ if [ "$ident" -eq 0 ]; then
   exit 1
 fi
 
-# Update dotfiles
-git checkout production && git pull
-
-# Remove dotfiles from rc file
-if [ "$1" == "zsh" ]; then
-    sed -i '' '/Dotfile installation start/,/Dotfile installation end/d' "${HOME}/.${1}rc"
-else
-    sed -i '/Dotfile installation start/,/Dotfile installation end/d' "${HOME}/.${1}rc"
-fi
-
-# Install dotfiles
-./install "$1"
-
-. "./src/bash/functions"
-kmsg "Update complete."
+# 1. Refresh the checkout, then let the installer prepare dependencies before editing the rc file.
+git checkout production && git pull || exit 1
+exec ./install "$1" --update

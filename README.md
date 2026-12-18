@@ -64,41 +64,35 @@ git switch -c config/uk-squid
 Supply the full branch name. For example, `gpb fix/login` creates
 `fix/login`. The function is loaded alongside `gacp`.
 
-## Container task interface
+## Compose profiles and host tasks
 
-Use `dcpu <task>` to perform a task and `dcpub <task>` to build and perform it.
-Existing Compose profiles, such as `dcpu production` and `dcpub ci-testing`,
-retain their behavior when no repository task is registered.
+Use `dcpu PROFILE` for `docker compose --profile PROFILE up`. Use
+`dcpub PROFILE` to build first. The helpers accept exactly one profile.
+They ignore repository task registrations and reject extra arguments.
+
+Use the repository's Makefile for host work and multi-step workflows.
+Run `make` in this checkout to see the available commands.
 
 On a Mac using the standard local Docker Desktop engine and Python 3,
 both commands remove unreferenced images older than six hours before and
 after a task, including on failure. They keep backups, deployment and
 rollback images, ambiguous service images and images with multiple tags.
-Inventory and explicit cleanup tasks run without these hooks.
+The installed Makefile runs the cleanup hooks.
 
-For standard `ci-testing`, `ci-linting` and `ci-docs` profiles, the helpers
-automatically mark the matching service for cleanup. No repository label is
-required. They use a temporary override only when it leaves the rest of the
-Compose configuration unchanged. Custom task handlers retain their own
-dispatch and can still use the existing run label.
+For `ci-testing`, `ci-linting` and `ci-docs`, the helpers read Compose's
+file selection, including `COMPOSE_FILE` in `.env`. They add a temporary
+run label to the matching service only if the rest of the resolved
+configuration stays the same. Run the command from the Compose project
+directory. Cleanup skips containers from other working directories.
+
+These managed runs use `up --no-recreate` to protect existing containers
+and their writable files. Even when `dcpub` builds a new image, Compose
+reuses existing containers, including dependencies, with their previous
+configuration.
 
 Only new, exited containers from this invocation with no mounts, restart
 policy or filesystem changes qualify. Logs go to `~/.local/state/dotfiles/compose/`.
 The helpers leave volumes, shared build cache and running workloads intact.
-
-A repository can list task names, one per line, in `.eci/compose-tasks` and
-provide an executable `.eci/compose-task` handler. The helpers call that handler
-with the operation (`up`, `up-build`, `up-detached`, `build`, or `down`) and task
-name, and return its exit status. The handler owns the Compose files, local
-isolation, interactive input, cleanup and failure reporting for its tasks.
-Only files in the current directory are consulted; no shell configuration is
-installed or sourced by dispatch. Treat task handlers as executable repository
-code, just like its existing build and container scripts.
-
-For example, ecisite provides `dcpu preview`, `dcpu preview-assets` and
-`dcpu preview-checks`. Use that repository's README for its supported tasks.
-After the approved dotfiles change is published, update the installed dotfiles
-before using repository tasks. This addition does not install itself.
 
 ## Uninstallation
 
@@ -200,12 +194,10 @@ commands to PATH without duplicating that entry. Check availability with
 `command -v start-server stop-server restart-server`.
 
 For example, `start-server ecisite production` updates and starts the production
-checkout. Within an updated ecisite checkout, `dcpu production` uses the same
-image preparation. Its approved content migration is owned by ecisite, runs once,
-and preserves subsequent administration edits. The older instance-maker
+checkout. Use the server commands for image preparation and site migrations. The older instance-maker
 `start-server.sh` is a deprecated forwarding wrapper.
 
-Use `dcpu ci-testing` and `dcpu ci-linting` for local container checks. Tests replace
+In the development checkout, use `make ci-testing` and `make ci-linting`. Tests replace
 server commands with isolated fixtures; they never prune the host or contact AWS.
 
 ### Service-owned image preparation
@@ -219,5 +211,34 @@ Existing sites without this registration continue their usual preparation.
 
 From a clean checkout, `config-server <name>` fast-forwards local production
 from origin and creates `config/<name>` there. For an existing configuration
-branch use `git switch config/<name>`. Registered tasks invoked through
-`dcpu` or `dcpub` receive any arguments after the task name verbatim.
+branch use `git switch config/<name>`.
+
+## Local operator service
+
+Open a new shell after upgrading. The `eci-operator` command calls the
+installed Makefile from any directory. Use `dcpu operator` only for a
+Compose profile named `operator`.
+
+**Host** — Start the listener once from any directory. Keep the terminal open.
+
+```sh
+eci-operator start
+```
+
+Startup launches no jobs. Ctrl-C stops the listener. Remote jobs continue
+until completion or their original deadline.
+
+**Operator** — From a separate authorized session, run
+`eci-operator VERB IDENTITY APPLICATION JOB`. Reuse the listener for later jobs.
+
+| Verb | When to use it |
+| --- | --- |
+| `check` | Preview the job without launching it. |
+| `submit` | Submit an approved job once. Check status to confirm startup. |
+| `status` | Check progress, especially after a timeout. |
+| `result` | Download permitted files and verify their SHA-256 hashes. |
+| `recover` | Resume a reconciled job with its original UUID, digest and deadline. |
+
+Never delete a claim or resubmit an uncertain job.
+
+[Operator setup and provider requirements](src/bash/operator.md)

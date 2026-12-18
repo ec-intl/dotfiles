@@ -152,7 +152,14 @@ class ComposeCleanup:
             print("Removed unused image", uid, file=sys.stderr)
 
     def disposable(self, item, run_id):
-        """Return whether this checkout owns an exited, unmounted CI service."""
+        """Check an inspected container before considering it for removal.
+
+        :param dict item: The container record from Docker inspect.
+        :param str run_id: The current invocation's ownership token.
+        :returns: Whether the stopped CI service meets the ownership and mount checks.
+        :rtype: bool
+        :raises KeyError: A required inspection field is missing.
+        """
         # 1. Keep mounted data, restarting services and other working directories.
         labels = item["Config"].get("Labels") or {}
         return (
@@ -190,13 +197,97 @@ class ComposeCleanup:
             if latest == item and not self.client.run("diff", uid):
                 self.client.run("container", "rm", uid)
 
-    def profile(self, task, operation, run_id):
-        """Return the exit status for a CI profile, labeling its disposable service.
+    def _sources(self, args):
+        """Resolve Compose's file list without writing its environment to disk.
 
-        task names the profile, operation selects up or up-build, and run_id
-        identifies this invocation for the existing exit hook.
+        :param list[str] args: The Compose command with its context and profile.
+        :returns: The selected paths in merge order, or an empty list for stdin
+            or an unknown configuration.
+        :rtype: list[str]
+        :raises subprocess.CalledProcessError: Compose cannot read the project.
+        :raises OSError: The host cannot run Compose or inspect the paths.
         """
-        # 1. Preserve custom Compose files and the default file search order.
+        # 1. Let Compose resolve exported settings and .env interpolation together.
+        environment = subprocess.check_output(
+            args + ["config", "--environment"], stdin=subprocess.DEVNULL, text=True
+        )
+        settings = dict(
+            line.split("=", 1)
+            for line in environment.splitlines()
+            if line.startswith(("COMPOSE_FILE=", "COMPOSE_PATH_SEPARATOR="))
+        )
+        files = settings.get("COMPOSE_FILE")
+        if files:
+            sources = files.split(settings.get("COMPOSE_PATH_SEPARATOR") or os.pathsep)
+            return [] if "-" in sources else sources
+
+        # 2. Check default names in the checkout when Compose omits COMPOSE_FILE.
+        sources = []
+        for suffix in ("", ".override"):
+            options = (
+                self.directory / f"{base}{suffix}.{ext}"
+                for base in ("compose", "docker-compose")
+                for ext in ("yaml", "yml")
+            )
+            path = next((p for p in options if p.is_file()), None)
+            if path:
+                sources.append(str(path))
+        return sources
+
+    def _override(self, args, task, run_id, overlay):
+        """Add a private label file only if it changes nothing else.
+
+        :param list[str] args: The Compose command with its context and profile.
+        :param str task: The matching CI profile and service name.
+        :param str run_id: The current invocation's ownership token.
+        :param pathlib.Path overlay: The temporary file for the label alone.
+        :returns: Compose file arguments, or an empty list to use normal discovery.
+        :rtype: list[str]
+        :raises OSError: The host cannot launch Docker or write the label file.
+        """
+        # 1. Preserve existing containers, mounted services and explicit owners.
+        try:
+            sources = self._sources(args)
+            if not sources:
+                return []
+            config = ["config", "--format", "json"]
+            original = json.loads(subprocess.check_output(args + config))
+            service = original["services"][task]
+            if service.get("volumes") or self.client.run(
+                "ps",
+                "-aq",
+                "--filter",
+                f"label=com.docker.compose.project={original['name']}",
+                "--filter",
+                f"label=com.docker.compose.service={task}",
+            ):
+                return []
+            existing = service.setdefault("labels", {})
+            if existing.get(RUN_LABEL, run_id) != run_id:
+                return []
+
+            # 2. Compare both resolved models in memory after adding only our label.
+            labels = {RUN_LABEL: run_id}
+            existing.update(labels)
+            overlay.write_text(json.dumps({"services": {task: {"labels": labels}}}))
+            flags = [arg for path in sources + [str(overlay)] for arg in ("-f", path)]
+            candidate = json.loads(subprocess.check_output(args + flags + config))
+            return flags if original == candidate else []
+        except (KeyError, ValueError, subprocess.CalledProcessError):
+            # 3. Let the foreground command report an unsupported configuration.
+            return []
+
+    def profile(self, task, operation, run_id):
+        """Run a managed CI profile without replacing retained containers.
+
+        :param str task: The CI profile and service name.
+        :param str operation: Use up-build to build before starting, or up to start.
+        :param str run_id: The ownership token from the entry hook.
+        :returns: The Compose exit status or the shell status for a signal.
+        :rtype: int
+        :raises OSError: The host cannot manage the temporary file or run Docker.
+        """
+        # 1. Protect existing containers even if discovery fails or another run starts.
         args = [
             "docker",
             "--context",
@@ -205,56 +296,14 @@ class ComposeCleanup:
             "--profile",
             task,
         ]
-        up = ["up"] + (["--build"] if operation == "up-build" else [])
-        files = os.getenv("COMPOSE_FILE")
-        if files:
-            sources = files.split(os.getenv("COMPOSE_PATH_SEPARATOR") or os.pathsep)
-        else:
-            sources = []
-            for suffix in ("", ".override"):
-                options = (
-                    self.directory / f"{base}{suffix}.{ext}"
-                    for base in ("compose", "docker-compose")
-                    for ext in ("yaml", "yml")
-                )
-                path = next((p for p in options if p.is_file()), None)
-                if path:
-                    sources.append(str(path))
-        if not sources or "-" in sources:
-            return subprocess.call(args + up)
-
-        # 2. Keep the private override outside the build context. Do not put
-        # rendered secrets on disk or replace an existing ownership label.
+        up = ["up", "--no-recreate"]
+        if operation == "up-build":
+            up.append("--build")
         with tempfile.TemporaryDirectory() as folder:
-            overlay = Path(folder) / "run.json"
-            labels = {RUN_LABEL: run_id}
-            overlay.write_text(json.dumps({"services": {task: {"labels": labels}}}))
-            flags = [arg for path in sources + [str(overlay)] for arg in ("-f", path)]
-            config = ["config", "--format", "json"]
-            try:
-                original = json.loads(subprocess.check_output(args + config))
-                service = original["services"][task]
-                # 2.1 Avoid changing the configuration of a retained container.
-                if service.get("volumes") or self.client.run(
-                    "ps",
-                    "-aq",
-                    "--filter",
-                    f"label=com.docker.compose.project={original['name']}",
-                    "--filter",
-                    f"label=com.docker.compose.service={task}",
-                ):
-                    return subprocess.call(args + up)
-                existing = service.setdefault("labels", {})
-                if existing.get(RUN_LABEL, run_id) != run_id:
-                    return subprocess.call(args + up)
-                existing.update(labels)
-                candidate = json.loads(subprocess.check_output(args + flags + config))
-            except (KeyError, ValueError, subprocess.CalledProcessError):
-                # 3. Leave unsupported configurations to the original invocation.
-                return subprocess.call(args + up)
-            if original == candidate:
-                args.extend(flags)
-            return subprocess.call(args + up)
+            flags = self._override(args, task, run_id, Path(folder) / "run.json")
+            status = subprocess.call(args + flags + up)
+        # 2. Python negates the signal number. Shells add it to 128.
+        return 128 - status if status < 0 else status
 
     def before(self):
         """Return the run token and engine snapshot, or None outside Desktop."""
@@ -283,7 +332,17 @@ class ComposeCleanup:
             self.expire_images()
 
     def dispatch(self, arguments):
-        """Run the phase selected by the command arguments or exit on misuse."""
+        """Run the requested cleanup hook or foreground CI profile.
+
+        :param list[str] arguments: The phase and its baseline or profile arguments.
+        :returns: None after the entry or exit hook.
+        :rtype: None
+        :raises SystemExit: The arguments are invalid or the profile finished.
+        :raises KeyError: A profile lacks the entry hook's ownership token.
+        :raises OSError: Docker or the local filesystem fails.
+        :raises subprocess.CalledProcessError: A cleanup command fails.
+        :raises ValueError: Docker or the entry hook supplied an invalid snapshot.
+        """
         # 1. Only the entry pass provides a token to the shell.
         if arguments == ["before"]:
             baseline = self.before()
@@ -303,7 +362,7 @@ class ComposeCleanup:
         elif len(arguments) == 2 and arguments[0] == "after":
             self.after(arguments[1])
         else:
-            sys.exit("Expected before or after with a baseline")
+            sys.exit("Expected before, profile SERVICE OPERATION or after BASELINE")
 
 
 if __name__ == "__main__":
