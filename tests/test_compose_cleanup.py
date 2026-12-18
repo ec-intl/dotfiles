@@ -113,12 +113,20 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(removed, [("image", "rm", "--no-prune", "unused")])
 
     def test_hooks(self):
-        """Exercise success, failure and health bypass in both supported shells."""
+        """Exercise foreground cleanup and validate other operations in both shells.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: A helper runs cleanup for the wrong operation or changes
+            the Compose exit status.
+        """
         # 1. Capture the order using isolated executables and an empty home.
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             helper = root / "dotfiles/src/bash/compose_cleanup.py"
             helper.parent.mkdir(parents=True)
+            shutil.copy2(SOURCE.parents[1] / "Makefile", root / "dotfiles/Makefile")
+            (root / "Makefile").write_text("$(error The checkout Makefile ran)\n")
             helper.write_text(
                 "import sys\nwith open('order','a') as log: print(sys.argv[1], file=log)\n"
                 "print('run:snapshot')\n"
@@ -126,14 +134,18 @@ class CleanupTests(unittest.TestCase):
             binary = root / "docker"
             binary.write_text('#!/bin/sh\necho "task" >>order\nexit "$RESULT"\n')
             binary.chmod(0o755)
-            # 2. Confirm the task determines the status and only managed calls clean.
+            # 2. Verify cleanup order despite an inherited Makefile and dry-run option.
             for shell in ("bash", "zsh"):
                 if not shutil.which(shell):
                     continue
-                for command, code in (
-                    ("dcpu test", 0),
-                    ("dcpub test", 47),
-                    ("dcpu release-health", 0),
+                foreground = ["before", "task", "after"]
+                for command, code, expected in (
+                    ("dcpu test", 0, foreground),
+                    ("dcpub test", 47, foreground),
+                    ("dcpd test", 0, ["task"]),
+                    ("dcpb test", 0, ["task"]),
+                    ("dcpud test", 0, ["task"]),
+                    ("dcpu test obsolete", 2, []),
                 ):
                     env = dict(
                         os.environ,
@@ -141,6 +153,8 @@ class CleanupTests(unittest.TestCase):
                         PATH=folder + os.pathsep + os.environ["PATH"],
                         RESULT=str(code),
                         DOCKER_HOST="",
+                        MAKEFLAGS="-n",
+                        MAKEFILES=str(root / "Makefile"),
                     )
                     log = root / "order"
                     log.write_text("")
@@ -159,7 +173,4 @@ class CleanupTests(unittest.TestCase):
                         check=False,
                     )
                     self.assertEqual(result.returncode, code, result.stderr)
-                    expected = (
-                        ["task"] if "health" in command else ["before", "task", "after"]
-                    )
                     self.assertEqual(log.read_text().splitlines(), expected, shell)
