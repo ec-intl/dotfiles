@@ -94,6 +94,14 @@ Only new, exited containers from this invocation with no mounts, restart
 policy or filesystem changes qualify. Logs go to `~/.local/state/dotfiles/compose/`.
 The helpers leave volumes, shared build cache and running workloads intact.
 
+## Local tests
+
+Run `make ci-testing` from the development checkout with a local Docker
+engine. The first build downloads the shell tools and the Python wheels
+listed in `src/bash/requirements.txt`. Docker reuses the build cache on
+subsequent runs. The tests run without network access and mount the
+checkout read-only. GitHub runs the same target.
+
 ## Uninstallation
 
 To uninstall the dotfiles, run the following commands:
