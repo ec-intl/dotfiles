@@ -57,3 +57,15 @@ Never repeat a submission or remove a lock, socket or claim to diagnose a failur
 | P80–P89 | Reserved provider exits. Consult the installed provider's code table. |
 
 The listener keeps provider output and internal codes off the denial response.
+
+The listener sends each denial before queuing its local code. A single
+writer drains up to 16 pending codes. If stderr stalls and the queue fills,
+the listener drops new codes and continues handling requests.
+
+After a failed submission or recovery, the host owner can read
+`~/.eci-operator/APPLICATION.JOB.diagnostic` even if the listener has exited.
+The supervisor records only the failure code. The next accepted recovery
+clears it. A missing file cannot establish success. Check the job state.
+
+An interrupted client reports C07–C11 if transmission has begun. A closed
+output pipe reports C11. Reconcile the job before repeating any operation.

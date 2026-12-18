@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -824,9 +825,153 @@ class OfflineOperator(Fixture):
                 )
                 # 2. Compare the wire response with the original one-field denial.
                 self.assertEqual(response, {"ok": False})
+                self.operator.diagnostics.join()
                 self.assertIn(code, err.getvalue())
                 self.assertNotIn("secret", err.getvalue())
                 self.assertNotIn("alice", err.getvalue())
+
+    def test_stalled_listener_diagnostic(self):
+        """Return a generic denial while the host diagnostic writer waits.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: A blocked diagnostic holds the request handler.
+        """
+        entered = threading.Event()
+        release = threading.Event()
+        timed_out = threading.Event()
+
+        def stall(stage):
+            """Hold the diagnostic writer until the handler returns.
+
+            :param str stage: The listener's fixed failure code.
+            :returns: None.
+            :rtype: None
+            """
+            # 1. Signal entry before waiting for the test to release the writer.
+            entered.set()
+            if not release.wait(5):
+                timed_out.set()
+
+        # 1. Send one invalid proof to an in-memory listener.
+        with patch.object(self.operator, "_report", side_effect=stall) as report:
+            try:
+                response, _ = self.exchange(
+                    ["check", "alice", "demo", "alice-one"], "bob"
+                )
+                self.assertEqual(response, {"ok": False})
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(timed_out.is_set())
+            finally:
+                release.set()
+                self.operator.diagnostics.join()
+            report.assert_called_once_with("L06")
+
+    def test_detached_diagnostic(self):
+        """Keep the detached provider failure private and clear it on recovery.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: The supervisor loses the code or discloses it to the client.
+        """
+        # 1. Use a pinned test provider that emits private text and exits with code 83.
+        body = PROVIDER.replace(
+            b"sys.exit('PRIVATE ERROR')",
+            b"print('private', file=sys.stderr)\n        sys.exit(83)",
+        )
+        self.write(self.folder / "demo.py", body)
+        self.policy["providers"]["demo"]["sha256"] = hashlib.sha256(body).hexdigest()
+        self.publish()
+        name = "alice-fail"
+        self.call("alice", "submit", name)
+        self.wait("alice", name, "reconcile")
+        diagnostic = self.folder / "demo.alice-fail.diagnostic"
+        self.assertEqual(diagnostic.read_text(), "P83")
+        self.assertEqual(diagnostic.stat().st_mode & 0o777, 0o600)
+        claim = self.folder / "demo.alice-fail.claim"
+        original = claim.read_bytes()
+        self.assertNotIn("P83", json.dumps(self.call("alice", "status", name)))
+        # 2. Start another listener object and recover the same claim successfully.
+        self.operator = self.api.Operator(self.homes["host"])
+        self.call("alice", "recover", name)
+        self.wait("alice", name, "finished")
+        self.assertFalse(diagnostic.exists())
+        self.assertEqual(claim.read_bytes(), original)
+
+    def test_expired_supervisor_diagnostic(self):
+        """Record an expired supervisor deadline without invoking the provider.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: A detached expired job executes or loses its timeout code.
+        """
+        # 1. Submit with the fixture clock two minutes behind the supervisor clock.
+        self.operator.jobs.clock = lambda: time.time() - 121
+        self.call("alice", "submit", "alice-expired")
+        self.wait("alice", "alice-expired", "reconcile")
+        # 2. Check the private record and the absence of a provider execution receipt.
+        path = self.folder / "demo.alice-expired.diagnostic"
+        self.assertEqual(path.read_text(), "P_TIMEOUT")
+        self.assertFalse((self.folder / "alice-expired.runs").exists())
+
+    def test_client_output_and_interrupts(self):
+        """Report a lost reply or a closed output pipe after one signed request.
+
+        :returns: None.
+        :rtype: None
+        :raises AssertionError: The client retries, discloses data or loses the failure stage.
+        """
+        # 1. Simulate a signed request, a reply interruption and a buffered output failure.
+        client = self.api.Operator(self.homes["alice"])
+        address = Mock()
+        address.lstat.return_value.st_uid = os.getuid()
+        for stage, code in (("C07", 130), ("C08", 130), ("C10", 130), ("C11", 1)):
+            peer = Mock()
+            stream = peer.makefile.return_value
+            reply = b'{"ok":true,"data":"private"}\n'
+            if stage == "C10":
+                reply = b'{"ok":true,"data":{},"files":[]}\n'
+            stream.readline.side_effect = [
+                b"0" * 64 + b"\n",
+                KeyboardInterrupt() if stage == "C08" else reply,
+            ]
+            if stage == "C07":
+                peer.sendall.side_effect = KeyboardInterrupt()
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            with self.subTest(stage=stage), os.fdopen(
+                write_fd, "w"
+            ) as output, patch.object(sys, "stdout", output), patch.object(
+                sys, "stderr", io.StringIO()
+            ) as err, patch.object(
+                client.installation, "endpoint", return_value=address
+            ), patch.object(
+                self.api.socket, "socket"
+            ) as factory, patch.object(
+                self.api.SignedRequest, "sign", return_value=b"signed"
+            ), patch.object(
+                client.artifacts, "receive", side_effect=KeyboardInterrupt
+            ):
+                factory.return_value.__enter__.return_value = peer
+                # 2. Check the exit, local stage and single transmission before closing stdout.
+                try:
+                    with self.assertRaises(SystemExit) as failure:
+                        client.run(["check", "alice", "demo", "alice-one"])
+                    self.assertEqual(failure.exception.code, code)
+                    self.assertIn(stage, err.getvalue())
+                    self.assertNotIn("private", err.getvalue())
+                    peer.sendall.assert_called_once()
+                    output.flush()
+                finally:
+                    with open(os.devnull, "w") as sink:
+                        os.dup2(sink.fileno(), output.fileno())
+        # 3. Interrupt the foreground listener and verify conventional silent shutdown.
+        with patch.object(client, "serve", side_effect=KeyboardInterrupt), patch.object(
+            sys, "stderr", io.StringIO()
+        ) as err, self.assertRaises(SystemExit) as stopped:
+            client.run(["start"])
+        self.assertEqual(stopped.exception.code, 130)
+        self.assertEqual(err.getvalue(), "")
 
     def test_operator_profile(self):
         """Route the operator profile through Compose and reject retired commands.
