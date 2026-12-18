@@ -37,6 +37,7 @@ cat <<EOF
 source "\${HOME}/dotfiles/src/bash/functions"
 set -a
 source "${src_dir}/env.env"
+[ -f "\${HOME}/.local/share/dotfiles/site/${1}.env" ] && source "\${HOME}/.local/share/dotfiles/site/${1}.env"
 # Add custom dotfiles
 # Add environment variables
 [ -f "\${HOME}/${1}-src/env.env" ] && source "\${HOME}/${1}-src/env.env"
@@ -46,6 +47,7 @@ source "${src_dir}/env.env"
 set +a
 # Add aliases
 source "${src_dir}/aliases"
+[ -f "\${HOME}/.local/share/dotfiles/site/${1}.aliases" ] && source "\${HOME}/.local/share/dotfiles/site/${1}.aliases"
 [ -f "\${HOME}/${1}-src/aliases" ] && source "\${HOME}/${1}-src/aliases"
 [ -d "\${HOME}/bash-src/src" ] && export BASHSRCPATH="\${HOME}/bash-src/"
 [ -d "\${HOME}/awk-src/scripts" ] && export AWKSRCPATH="\${HOME}/awk-src/"

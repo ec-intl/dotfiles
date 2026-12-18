@@ -295,10 +295,22 @@ _eci_managed_compose() (
 
 dcpu() { _eci_compose up "$@"; }
 
+_eci_site_server() {
+  # 1. Load only the site installed for this account.
+  local site="$HOME/.local/share/dotfiles/site/server-startup.sh"
+  if [[ ! -r "$site" ]]; then
+    emsg "C_INSTALL" >&2
+    return 2
+  fi
+  # shellcheck disable=SC1090
+  source "$site" || return $?
+  "$@"
+}
+
 eci-operator() {
   # 1. Check the installed files before invoking a fixed target.
   if [[ ! -x "$HOME/.local/share/dcpu/operator/bin/python" ||
-        ! -r "$HOME/dotfiles/src/bash/operator_service.py" ||
+        ! -r "$HOME/.local/share/dotfiles/site/operator_service.py" ||
         ! -r "$HOME/dotfiles/Makefile" ]] || ! command -v make >/dev/null; then
     emsg "C_INSTALL" >&2
     return 1

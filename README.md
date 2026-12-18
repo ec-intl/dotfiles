@@ -167,78 +167,16 @@ You can find more information about each dot file in this repository by reading 
 
 If you have any problems with the dotfiles, please open an issue in this repository.
 
-## Site startup
+## Optional site commands
 
-The installed `start-server <repository> [branch]` command preserves the existing
-startup sequence: prepare Docker access, prune unused resources to reclaim disk
-space, use the configured ECR credential helper to pull the application and ECI proxy images, update the
-checkout, and launch through the shared Compose interface. Staging runs in the
-foreground; other branches run detached. Failures stop startup and retain the
-pull reports in `~/deployments`; successful completion removes that directory.
+Public installation needs no site credentials. If you use the server or
+operator commands, install your site package before updating dotfiles.
+Reconcile active jobs and stop the old listener before the update. Follow
+the site instructions to restart it and verify access before submitting jobs.
+The commands load files from `~/.local/share/dotfiles/site`. Open a fresh
+shell after both installations. A missing site command reports `C_INSTALL`.
 
-The branch defaults to `production` for all three commands:
-
-```bash
-start-server ecisite
-stop-server ecisite
-restart-server ecisite
-```
-
-Pass a branch explicitly when needed, for example `start-server ecisite staging`.
-`stop-server` calls the shared Compose `down` task without pulling or pruning.
-`restart-server` stops first and starts only if stopping succeeds.
-
-After updating an existing installation, open a new terminal or load the shared
-helpers with `source "$HOME/dotfiles/src/bash/functions"`. This adds the installed
-commands to PATH without duplicating that entry. Check availability with
-`command -v start-server stop-server restart-server`.
-
-For example, `start-server ecisite production` updates and starts the production
-checkout. Use the server commands for image preparation and site migrations. The older instance-maker
-`start-server.sh` is a deprecated forwarding wrapper.
-
-In the development checkout, use `make ci-testing` and `make ci-linting`. Tests replace
-server commands with isolated fixtures; they never prune the host or contact AWS.
-
-### Service-owned image preparation
-
-For a named service, host bootstrap creates the directory
-`~/.config/eci/services/<repository>`. Inspect the checkout’s
-`.eci/compose-tasks` and executable `.eci/compose-task` before registration.
-After updating the selected branch, `start-server` invokes the registered task
-as `prepare <branch>` and starts it only on success. The task owns image pulls.
-Existing sites without this registration continue their usual preparation.
-
-From a clean checkout, `config-server <name>` fast-forwards local production
-from origin and creates `config/<name>` there. For an existing configuration
-branch use `git switch config/<name>`.
-
-## Local operator service
-
-Open a new shell after upgrading. The `eci-operator` command calls the
-installed Makefile from any directory. Use `dcpu operator` only for a
-Compose profile named `operator`.
-
-**Host** — Start the listener once from any directory. Keep the terminal open.
-
-```sh
-eci-operator start
-```
-
-Startup launches no jobs. Ctrl-C stops the listener. Remote jobs continue
-until completion or their original deadline.
-
-**Operator** — From a separate authorized session, run
-`eci-operator VERB IDENTITY APPLICATION JOB`. Reuse the listener for later jobs.
-
-| Verb | When to use it |
-| --- | --- |
-| `check` | Preview the job without launching it. |
-| `submit` | Submit an approved job once. Check status to confirm startup. |
-| `status` | Check progress, especially after a timeout. |
-| `result` | Download permitted files and verify their SHA-256 hashes. |
-| `recover` | Resume a reconciled job with its original UUID, digest and deadline. |
-
-Never delete a claim or resubmit an uncertain job.
-
-[Operator setup and provider requirements](src/bash/operator.md)
+Use `start-server <repository> [branch]`, `stop-server` and `restart-server`
+as before. Run `make operator-start` from the dotfiles checkout or
+`eci-operator start` from another directory. Follow your site's instructions
+for configuration and access.
