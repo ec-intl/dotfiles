@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import queue
 import re
 import secrets
 import selectors
@@ -31,6 +32,8 @@ CHUNK = 1024 * 1024
 AUTH_TIMEOUT = 600
 REQUEST_TIMEOUT = 10
 REQUEST_LIMIT = 4096
+# Hold at most one pending diagnostic per available handler slot.
+HANDLER_LIMIT = 16
 
 
 class Response:
@@ -342,6 +345,21 @@ class Provider:
                 return self._read_response(process, deadline, timeout)
 
     @staticmethod
+    def failure_code(error):
+        """Select a local dispatch code without copying provider output.
+
+        :param Exception error: The exception from a job dispatch.
+        :returns: A reserved provider code or the general dispatch code.
+        :rtype: str
+        """
+        # 1. Map only the reserved exit range and the subprocess deadline.
+        if isinstance(error, subprocess.TimeoutExpired):
+            return "P_TIMEOUT"
+        if isinstance(error, subprocess.CalledProcessError):
+            return f"P{error.returncode}" if 80 <= error.returncode <= 89 else "P_EXIT"
+        return "L09"
+
+    @staticmethod
     def _read_response(process, deadline, timeout):
         """Read bounded stdout and stop the entire provider group on failure.
 
@@ -450,6 +468,7 @@ class Job:
         storage = registry.installation
         self.claim = storage.root / (".".join(self.key) + ".claim")
         self.state = self.claim.with_suffix(".state")
+        self.diagnostic = self.claim.with_suffix(".diagnostic")
         self.lock_path = self.claim.with_suffix(".lock")
         self.record = None
         if self.claim.exists():
@@ -487,6 +506,8 @@ class Job:
         # 2. Reject a finished job and mark any other reservation for reconciliation.
         if self.state.exists() and self.state.read_text() == "finished":
             raise PermissionError("Completed")
+        # 3. Remove the previous attempt's code while holding the worker lock.
+        self.diagnostic.unlink(missing_ok=True)
         self._write_record(self.state, "reconcile")
 
     @staticmethod
@@ -554,6 +575,9 @@ class Job:
     def supervise(cls, descriptor, arguments):
         """Reload the approved provider and supervise its process independently.
 
+        Record a failed attempt's stage beside the private claim before releasing
+        the lock. Keep the reconciliation marker if the host cannot save the code.
+
         :param int descriptor: The inherited numeric file descriptor for the locked job.
         :param typing.BinaryIO arguments: The open private file object with the signed request
             fields and approved provider grant.
@@ -572,11 +596,18 @@ class Job:
                     raise PermissionError("Invalid worker lock")
                 # 2. Run only while the saved claim gives the provider time to execute.
                 remaining = job.record["deadline"] - time.time()
-                if remaining > 0:
+                if remaining <= 0:
+                    job._write_record(job.diagnostic, "P_TIMEOUT")
+                    return
+                try:
                     provider.invoke(job.verb, remaining, job.record, worker)
-                    job._write_record(job.state, "finished")
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    # 2.1 Persist only the code while this supervisor still owns the lock.
+                    job._write_record(job.diagnostic, Provider.failure_code(error))
+                    return
+                job._write_record(job.state, "finished")
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            # 2.1 Leave the reconciliation marker if validation, execution or publication fails.
+            # 3. Leave the reconciliation marker if validation, execution or publication fails.
             return
 
     def _phase(self):
@@ -782,7 +813,7 @@ class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         :raises OSError: The socket cannot bind or start listening.
         """
         # 1. Create a bounded semaphore for this listener's connection threads.
-        self.slots = threading.BoundedSemaphore(16)
+        self.slots = threading.BoundedSemaphore(HANDLER_LIMIT)
         self.operator = operator
         super().__init__(str(address), Handler)
 
@@ -862,6 +893,10 @@ class Operator:
         self.environment = os.environ if environment is None else environment
         self.jobs = JobRegistry(self.installation, clock)
         self.artifacts = Artifacts(self.root)
+        self.diagnostics: queue.Queue = queue.Queue(maxsize=HANDLER_LIMIT)
+        self._diagnostic_lock = threading.Lock()
+        self._reporting = False
+        self.stage = "C00"
 
     @staticmethod
     def _read_request(reader, connection):
@@ -914,23 +949,30 @@ class Operator:
         nonce = secrets.token_hex(32)
         writer.write(nonce.encode() + b"\n")
         try:
+            stage = "L05"
             request, signature = self._read_request(reader, connection)
             # 2. Verify the signature and grant before loading the provider and claim.
             signed = SignedRequest(request)
+            stage = "L06"
             grant = signed.authenticate(
                 self.installation, nonce, signature, self.jobs.clock()
             )
+            stage = "L07"
             provider = Provider(self.installation, signed, grant, self.environment)
+            stage = "L08"
             job = Job(self.jobs, signed, provider)
+            stage = "L09"
             result = job.dispatch()
             if (
                 request[0] == "result"
                 and isinstance(result, dict)
                 and "artifacts" in result
             ):
+                stage = "L10"
                 connection.settimeout(120)
                 self.artifacts.send(writer, job, result)
                 return
+            stage = "L11"
             response = Response.encode({"ok": True, "data": result})
         except (
             ValueError,
@@ -939,11 +981,72 @@ class Operator:
             KeyError,
             OSError,
             subprocess.SubprocessError,
-        ):
-            # 3. Replace the exception details with a single false status flag.
+        ) as error:
+            # 3. Keep each thread's stage on the host and send only the denial flag.
+            if stage == "L09":
+                stage = Provider.failure_code(error)
             connection.settimeout(REQUEST_TIMEOUT)
-            response = Response.encode({"ok": False})
+            try:
+                writer.write(Response.encode({"ok": False}))
+            finally:
+                self._enqueue(stage)
+            return
         writer.write(response)
+
+    def _enqueue(self, stage):
+        """Queue a listener code without waiting for the diagnostic stream.
+
+        :param str stage: The fixed failure code for this connection.
+        :returns: None. Drop the code if the queue is full or the writer cannot start.
+        :rtype: None
+        """
+        # 1. Serialize the transition between an idle queue and a single writer.
+        with self._diagnostic_lock:
+            try:
+                self.diagnostics.put_nowait(stage)
+            except queue.Full:
+                return
+            if not self._reporting:
+                try:
+                    threading.Thread(target=self._drain, daemon=True).start()
+                    self._reporting = True
+                except RuntimeError:
+                    self.diagnostics.get_nowait()
+                    self.diagnostics.task_done()
+
+    def _drain(self):
+        """Write queued codes on a daemon thread until the queue empties.
+
+        :returns: None after releasing the writer slot.
+        :rtype: None
+        """
+        # 1. Check for an empty queue under the same lock that admits new codes.
+        while True:
+            with self._diagnostic_lock:
+                try:
+                    stage = self.diagnostics.get_nowait()
+                except queue.Empty:
+                    self._reporting = False
+                    return
+            # 2. Release the lock before writing to a potentially stalled stream.
+            try:
+                self._report(stage)
+            finally:
+                self.diagnostics.task_done()
+
+    @staticmethod
+    def _report(message):
+        """Write a fixed diagnostic to stderr without interrupting a denial.
+
+        :param str message: The local stage message without request or exception data.
+        :returns: None.
+        :rtype: None
+        """
+        # 1. Ignore a closed diagnostic stream so the peer still receives its reply.
+        try:
+            PTColors(stream=sys.stderr).failmsg(message)
+        except (OSError, ValueError):
+            pass
 
     def serve(self):
         """Own a single private socket. Never start work on startup or restart.
@@ -957,10 +1060,14 @@ class Operator:
         :raises KeyboardInterrupt: The foreground operator interrupts the listener.
         """
         # 1. Acquire the listener's file lock before unlinking an existing socket.
+        self.stage = "L00"
         address = self.installation.endpoint(os.getuid())
+        self.stage = "L01"
         self.installation.private(self.root / "policy.json")
+        self.stage = "L02"
         with (address.parent / "listener.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.stage = "L03"
             if address.is_socket():
                 address.unlink()
             # 2. Bind the socket, serve requests and unlink the socket on exit.
@@ -972,6 +1079,7 @@ class Operator:
                         PTColors().infomsg("Operator listening")
                     else:
                         print("Operator listening", flush=True)
+                    self.stage = "L04"
                     service.serve_forever()
                 finally:
                     address.unlink(missing_ok=True)
@@ -989,32 +1097,53 @@ class Operator:
         :raises PermissionError: The host identity is unsafe or the listener rejects the
             request.
         :raises ValueError: An identifier, challenge, response or transfer fails validation.
-        :raises OSError: A configuration file, socket or result directory is unavailable.
+        :raises OSError: A configuration file, socket, result directory or output pipe fails.
         :raises subprocess.SubprocessError: OpenSSH fails to sign the request.
         """
         # 1. Read the host UID and compare it with the socket owner's UID.
+        self.stage = "C01"
         signed = SignedRequest(request)
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(AUTH_TIMEOUT + 20)
+            self.stage = "C02"
             uid = int(self.installation.private(self.root / "host.uid").read_text())
+            self.stage = "C03"
             address = self.installation.endpoint(uid)
             if not address.is_socket() or address.lstat().st_uid != uid:
                 raise PermissionError("Invalid listener")
+            self.stage = "C04"
             connection.connect(str(address))
+            self.stage = "C05"
             stream = connection.makefile("rb")
             nonce = stream.readline(66).decode().strip()
             if not re.fullmatch("[0-9a-f]{64}", nonce):
                 raise ValueError("Invalid challenge")
             # 2. Sign the challenge and send the request as a single JSON line.
-            connection.sendall(signed.sign(self.installation.home, nonce))
+            self.stage = "C06"
+            message = signed.sign(self.installation.home, nonce)
+            self.stage = "C07"
+            connection.sendall(message)
+            self.stage = "C08"
             response = json.loads(stream.readline(LIMIT))
+            if not isinstance(response, dict) or type(response.get("ok")) is not bool:
+                raise ValueError("Invalid response")
             if not response["ok"]:
+                self.stage = "C09"
                 raise PermissionError("Denied")
             if "files" in response:
+                self.stage = "C10"
                 response["data"]["directory"] = self.artifacts.receive(
                     stream, response["files"]
                 )
-            print(json.dumps(response["data"]))
+            self.stage = "C11"
+            # 3. Flush here so a closed pipe fails inside the guarded output stage.
+            try:
+                print(json.dumps(response["data"]), flush=True)
+            except BrokenPipeError:
+                # 3.1 Redirect the failed descriptor before Python flushes again on exit.
+                with open(os.devnull, "w") as sink:
+                    os.dup2(sink.fileno(), sys.stdout.fileno())
+                raise
 
     def run(self, args):
         """Serve or print one CLI result. Exit with a redacted message on failure.
@@ -1031,6 +1160,7 @@ class Operator:
         """
         # 1. Set the umask to 0077 and check the operator directory's ownership and mode.
         os.umask(0o077)
+        self.stage = "C00"
         try:
             self.root.mkdir(mode=0o700, exist_ok=True)
             self.installation.private(self.root)
@@ -1040,12 +1170,13 @@ class Operator:
             else:
                 self.client(args)
         except KeyboardInterrupt:
+            # 3. Report uncertain delivery without logging normal listener shutdown.
+            if self.stage in ("C07", "C08", "C09", "C10", "C11"):
+                self._report(self.stage)
             sys.exit(130)
-        except (ValueError, OSError, KeyError, subprocess.SubprocessError):
-            # 3. Send a fixed diagnostic to stderr without disclosing the exception.
-            PTColors(stream=sys.stderr).failmsg(
-                "Operator unavailable or request denied. Check status before retrying."
-            )
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+            # 4. Print only the fixed local stage, even after an uncertain delivery.
+            self._report(self.stage)
             sys.exit(1)
 
 
