@@ -272,14 +272,22 @@ _eci_compose() {
 }
 
 _eci_managed_compose() (
-  local baseline
+  local baseline helper="$HOME/dotfiles/src/bash/compose_cleanup.py" operation=up
   # 1. Retain the Desktop cleanup hooks around foreground Compose runs.
-  if [[ -f "$HOME/dotfiles/src/bash/compose_cleanup.py" && -z ${DOCKER_HOST:-} ]] &&
+  if [[ -f "$helper" && -z ${DOCKER_HOST:-} ]] &&
       command -v python3 >/dev/null; then
     baseline=$(_eci_make before) || return $?
     if [[ -n "$baseline" ]]; then
       export ECI_COMPOSE_RUN_ID="${baseline%%:*}"
       trap 'ECI_SNAPSHOT="$baseline" _eci_make after || emsg "Docker cleanup incomplete" >&2' EXIT
+      # 2. Keep the Compose status outside Make, which maps task failures to 2.
+      case "$1" in
+        ci-testing|ci-linting|ci-docs)
+          if [[ ${2:-} == --build ]]; then operation=up-build; fi
+          python3 -I "$helper" profile "$1" "$operation"
+          return $?
+          ;;
+      esac
     fi
   fi
   docker compose --profile "$1" up "${@:2}"

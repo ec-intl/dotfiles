@@ -79,10 +79,19 @@ after a task, including on failure. They keep backups, deployment and
 rollback images, ambiguous service images and images with multiple tags.
 The installed Makefile runs the cleanup hooks.
 
-To opt a disposable `ci-testing` or `ci-linting` service into cleanup, add
-the Compose label `com.ec-intl.run: "${ECI_COMPOSE_RUN_ID:-}"`. Only new,
-exited containers from this invocation with no mounts, restart policy or
-filesystem changes qualify. Logs go to `~/.local/state/dotfiles/compose/`.
+For `ci-testing`, `ci-linting` and `ci-docs`, the helpers read Compose's
+file selection, including `COMPOSE_FILE` in `.env`. They add a temporary
+run label to the matching service only if the rest of the resolved
+configuration stays the same. Run the command from the Compose project
+directory. Cleanup skips containers from other working directories.
+
+These managed runs use `up --no-recreate` to protect existing containers
+and their writable files. Even when `dcpub` builds a new image, Compose
+reuses existing containers, including dependencies, with their previous
+configuration.
+
+Only new, exited containers from this invocation with no mounts, restart
+policy or filesystem changes qualify. Logs go to `~/.local/state/dotfiles/compose/`.
 The helpers leave volumes, shared build cache and running workloads intact.
 
 ## Uninstallation
