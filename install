@@ -8,7 +8,7 @@ if [ "$1" != "zsh" ] && [ "$1" != "bash" ]; then
   exit 1
 fi
 # 1. Install the shared formatter before any shell helper writes a message.
-runtime="$HOME/.local/share/dcpu/operator"
+runtime="$HOME/.local/share/dotfiles/venv"
 if ! "$runtime/bin/python" -I -c 'from importlib.metadata import version
 from pathlib import Path
 from sys import argv
@@ -16,13 +16,13 @@ from ptcolors.ptcolors import PTColors
 pins = (line.split("==") for line in Path(argv[1]).read_text().splitlines())
 raise SystemExit(any(version(name) != pin for name, pin in pins))' \
     "$HOME/dotfiles/src/bash/requirements.txt" 2>/dev/null; then
-  venv_options=()
   # 1.1 Rebuild the dedicated environment if its interpreter link has stopped working.
   if [[ -e "$runtime/bin/python" || -L "$runtime/bin/python" ]] &&
      ! "$runtime/bin/python" -I -c 'pass' 2>/dev/null; then
-    venv_options+=(--clear)
+    backup=$(mktemp -d "$runtime.backup.XXXXXX") || exit 1
+    mv "$runtime" "$backup/venv" || exit 1
   fi
-  python3 -I -m venv "${venv_options[@]}" "$runtime" || exit 1
+  python3 -I -m venv "$runtime" || exit 1
   "$runtime/bin/python" -I -m pip install --disable-pip-version-check --only-binary=:all: \
     --requirement "$HOME/dotfiles/src/bash/requirements.txt" || exit 1
 fi
