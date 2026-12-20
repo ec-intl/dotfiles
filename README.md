@@ -177,14 +177,11 @@ If you have any problems with the dotfiles, please open an issue in this reposit
 
 ## Optional site commands
 
-Public installation needs no site credentials. If you use the server or
-operator commands, install your site package before updating dotfiles.
-Reconcile active jobs and stop the old listener before the update. Follow
-the site instructions to restart it and verify access before submitting jobs.
-The commands load files from `~/.local/share/dotfiles/site`. Open a fresh
-shell after both installations. A missing site command reports `C_INSTALL`.
+Public installation needs no site credentials. Install your site package
+for `start-server <repository> [branch]`, `stop-server` and `restart-server`.
+These commands load files from `~/.local/share/dotfiles/site` and report
+`C_INSTALL` when the site package is missing.
 
-Use `start-server <repository> [branch]`, `stop-server` and `restart-server`
-as before. Run `make operator-start` from the dotfiles checkout or
-`eci-operator start` from another directory. Follow your site's instructions
-for configuration and access.
+Run `./update bash` or `./update zsh` for your shell and open a fresh terminal.
+The installer puts the shared formatter in `~/.local/share/dotfiles/venv`
+and leaves earlier environments in place.

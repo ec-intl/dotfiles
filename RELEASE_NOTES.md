@@ -1,3 +1,9 @@
+# dotfiles v1.10.0
+
+- Remove the operator shell command and Make targets.
+- Keep Docker Compose profiles and optional site server commands.
+- Run `./update bash` or `./update zsh` to install the formatter in its new location.
+
 # dotfiles v1.5.1 — release publication correction
 
 Preparation #118; release #119; implementation #117.

@@ -89,7 +89,15 @@ class ComposeProfiles(unittest.TestCase):
                 }
                 # 3. Check plain and registered profiles, then reject invalid argument vectors.
                 for helper, operation in operations.items():
-                    for profile in ("production", "preview", "operator", "*"):
+                    for profile in (
+                        "production",
+                        "preview",
+                        "operator",
+                        "review",
+                        "generate",
+                        "upload",
+                        "*",
+                    ):
                         self.assertEqual(
                             run(helper, profile),
                             (47, ["compose", "--profile", profile, *operation]),

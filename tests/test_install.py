@@ -211,8 +211,9 @@ class InstalledHelpers(unittest.TestCase):
         home = self.home
         local = home / ".local"
         local.unlink()
-        runtime = local / "share/dcpu/operator"
+        runtime = local / "share/dotfiles/venv"
         (runtime / "bin").mkdir(parents=True)
+        (runtime / "sentinel").write_text("keep")
         (runtime / "bin/python").symlink_to(home / "removed-python")
         (runtime / "bin/python3").symlink_to(home / "removed-python")
         env = {
@@ -242,6 +243,41 @@ class InstalledHelpers(unittest.TestCase):
         )
         self.assertEqual(repaired.returncode, 0, repaired.stderr)
         self.assertIn("INFORMATION", repaired.stdout)
+
+        (backup,) = runtime.parent.glob("venv.backup.*/venv/sentinel")
+        self.assertEqual(backup.read_text(), "keep")
+
+    def test_formatter_before_reinstall(self):
+        """Keep the previous formatter available after a checkout-only update.
+
+        :returns: None.
+        :rtype: None
+        :raises OSError: The account cannot link the formatter.
+        :raises AssertionError: The shell loses the formatted message.
+        :raises subprocess.CalledProcessError: The shell cannot load its helpers.
+        """
+        # 1. Simulate a production pull before the installer creates the new runtime.
+        local = self.home / ".local"
+        local.unlink()
+        previous = local / "share/dcpu/operator"
+        previous.parent.mkdir(parents=True)
+        previous.symlink_to(self.distribution.home / ".local/share/dotfiles/venv")
+        # 2. Simulate an interrupted installation with a nonfunctional interpreter.
+        current = local / "share/dotfiles/venv/bin/python"
+        current.parent.mkdir(parents=True)
+        current.write_text("#!/bin/sh\nexit 1\n")
+        current.chmod(0o755)
+        # 3. Confirm both shells still use the previous formatter.
+        for shell in self.distribution.shells:
+            result = subprocess.run(
+                [shell, "-c", ". ./src/bash/functions; imsg ready"],
+                cwd=self.home / "dotfiles",
+                env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("INFORMATION", result.stdout)
 
     def test_installed_messages(self):
         """Check the shell helpers outside the checkout with an isolated home.
@@ -356,7 +392,7 @@ class InstalledHelpers(unittest.TestCase):
             self.assertFalse(marker.exists())
 
     def test_site_commands(self):
-        """Require a separate installation and preserve literal client arguments.
+        """Check private server dispatch and the removal of retired entry points.
 
         :returns: None.
         :rtype: None
@@ -377,41 +413,37 @@ class InstalledHelpers(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn("C_INSTALL", result.stderr)
         for shell in self.distribution.shells:
-            launch = [
-                shell,
-                "-c",
-                '. "$1" >/dev/null; shift; eci-operator "$@"',
-                "test",
-                str(self.home / ("." + shell + "rc")),
-            ]
-            missing = subprocess.run(
-                launch + ["start"],
+            result = subprocess.run(
+                [
+                    shell,
+                    "-c",
+                    '. "$1" >/dev/null && ! command -v eci-operator',
+                    "test",
+                    str(self.home / ("." + shell + "rc")),
+                ],
                 cwd=self.cwd,
                 env=env,
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(missing.returncode, 1)
-            self.assertIn("C_INSTALL", missing.stderr)
-
-        direct = subprocess.run(
-            ["make", "operator-start"],
-            cwd=self.home / "dotfiles",
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(direct.returncode, 0)
-        self.assertIn("C_INSTALL", direct.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for target in ("check-operator", "operator-start", "operator-client"):
+            result = subprocess.run(
+                ["make", "-n", target],
+                cwd=self.home / "dotfiles",
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
 
         # 2. Put doubles in this user's site directory without changing the shared seed.
         shared = self.home / ".local"
         shared.unlink()
         site = shared / "share/dotfiles/site"
         site.mkdir(parents=True)
-        (shared / "share/dcpu").symlink_to(self.distribution.home / ".local/share/dcpu")
-        (site / "operator_service.py").write_text(
-            "import sys\nprint(' '.join(sys.argv[1:]))\n"
+        (shared / "share/dotfiles/venv").symlink_to(
+            self.distribution.home / ".local/share/dotfiles/venv"
         )
         (site / "server-startup.sh").write_text(
             "".join(
@@ -419,37 +451,7 @@ class InstalledHelpers(unittest.TestCase):
                 for action in ("start", "stop", "restart")
             )
         )
-        # 3. Check command dispatch from both installed shells and the direct Make target.
-        for shell in self.distribution.shells:
-            for args in (
-                ["start"],
-                ["check", "user", "app", "$(shell touch intercepted)"],
-            ):
-                result = subprocess.run(
-                    [
-                        shell,
-                        "-c",
-                        '. "$1" >/dev/null; shift; eci-operator "$@"',
-                        "test",
-                        str(self.home / ("." + shell + "rc")),
-                        *args,
-                    ],
-                    cwd=self.cwd,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), " ".join(args))
-        result = subprocess.run(
-            ["make", "operator-start"],
-            cwd=self.home / "dotfiles",
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "start")
+        # 3. Check the installed server commands from an unrelated directory.
         for action in ("start", "stop", "restart"):
             result = subprocess.run(
                 [str(self.home / "dotfiles/bin" / f"{action}-server"), "demo"],
