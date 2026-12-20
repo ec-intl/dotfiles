@@ -34,7 +34,13 @@ class ComposeProfiles(unittest.TestCase):
                 (root / "functions").write_text(functions)
                 binary = root / "docker"
                 binary.write_text(
-                    '#!/bin/sh\nprintf "%s\\n" "$@" > "$DOCKER_LOG"\nexit "$DOCKER_STATUS"\n'
+                    "#!/bin/sh\n"
+                    'printf "%s\\n" "$@" > "$DOCKER_LOG"\n'
+                    'if [ "$4" = config ] && [ "$5" = --services ]; then\n'
+                    '  printf "%s\\n" "$SERVICES"\n'
+                    '  exit "$CONFIG_STATUS"\n'
+                    "fi\n"
+                    'exit "$DOCKER_STATUS"\n'
                 )
                 binary.chmod(0o755)
                 log = root / "docker-args"
@@ -44,6 +50,8 @@ class ComposeProfiles(unittest.TestCase):
                     HOME=folder,
                     DOCKER_LOG=str(log),
                     DOCKER_STATUS="47",
+                    CONFIG_STATUS="0",
+                    SERVICES="worker",
                 )
 
                 def run(*args):
@@ -110,4 +118,29 @@ class ComposeProfiles(unittest.TestCase):
                         ("generate", "extra"),
                     ):
                         self.assertEqual(run(helper, *invalid), (2, []))
+                # 4. Select a single matching service and pass through its exit status.
+                prefix = ["compose", "--profile", "worker"]
+                for helper in ("dcpu", "dcpub"):
+                    args = [*prefix, *operations[helper]]
+                    for code in (0, 47):
+                        env.update(SERVICES="worker", DOCKER_STATUS=str(code))
+                        self.assertEqual(
+                            run(helper, "worker"),
+                            (code, [*args, "--exit-code-from", "worker"]),
+                        )
+                    # 4.1 Preserve the whole project when other services participate.
+                    env["SERVICES"] = "worker\ncache"
+                    self.assertEqual(run(helper, "worker"), (47, args))
+                    # 4.2 Stop before up when Compose cannot resolve the project.
+                    env["CONFIG_STATUS"] = "19"
+                    self.assertEqual(
+                        run(helper, "worker"), (19, [*prefix, "config", "--services"])
+                    )
+                    # 4.3 Wildcard and CI profiles bypass service discovery.
+                    for name in ("*", "ci-testing", "ci-linting", "ci-docs"):
+                        self.assertEqual(
+                            run(helper, name),
+                            (47, ["compose", "--profile", name, *operations[helper]]),
+                        )
+                    env["CONFIG_STATUS"] = "0"
                 self.assertFalse((root / "intercepted").exists())

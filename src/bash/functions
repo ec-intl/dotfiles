@@ -266,7 +266,7 @@ _eci_compose() {
 }
 
 _eci_managed_compose() (
-  local baseline helper="$HOME/dotfiles/src/bash/compose_cleanup.py" operation=up
+  local baseline="" helper="$HOME/dotfiles/src/bash/compose_cleanup.py" operation=up
   # 1. Retain the Desktop cleanup hooks around foreground Compose runs.
   if [[ -f "$helper" && -z ${DOCKER_HOST:-} ]] &&
       command -v python3 >/dev/null; then
@@ -274,16 +274,27 @@ _eci_managed_compose() (
     if [[ -n "$baseline" ]]; then
       export ECI_COMPOSE_RUN_ID="${baseline%%:*}"
       trap 'ECI_SNAPSHOT="$baseline" _eci_make after || emsg "Docker cleanup incomplete" >&2' EXIT
-      # 2. Keep the Compose status outside Make, which maps task failures to 2.
-      case "$1" in
-        ci-testing|ci-linting|ci-docs)
-          if [[ ${2:-} == --build ]]; then operation=up-build; fi
-          python3 -I "$helper" profile "$1" "$operation"
-          return $?
-          ;;
-      esac
     fi
   fi
+  case "$1" in
+    ci-testing|ci-linting|ci-docs)
+      # 2. Keep managed CI runs on their existing cleanup path.
+      if [[ -n "$baseline" ]]; then
+        if [[ ${2:-} == --build ]]; then operation=up-build; fi
+        python3 -I "$helper" profile "$1" "$operation"
+        return $?
+      fi
+      ;;
+    '*') ;;
+    *)
+      # 3. Return the container status only for a single matching service.
+      local services
+      services=$(docker compose --profile "$1" config --services) || return $?
+      if [[ "$services" == "$1" ]]; then
+        set -- "$@" --exit-code-from "$1"
+      fi
+      ;;
+  esac
   docker compose --profile "$1" up "${@:2}"
 )
 

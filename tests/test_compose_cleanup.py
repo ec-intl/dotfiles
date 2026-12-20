@@ -369,13 +369,16 @@ class CleanupTests(unittest.TestCase):
                 "print('run:snapshot')\n"
             )
             binary = root / "docker"
-            binary.write_text('#!/bin/sh\necho "task" >>order\nexit "$RESULT"\n')
+            binary.write_text(
+                '#!/bin/sh\nif [ "$4" = config ]; then echo config >>order; echo test; exit 0; fi\n'
+                'echo "task" >>order\nexit "$RESULT"\n'
+            )
             binary.chmod(0o755)
             # 2. Verify cleanup order despite an inherited Makefile and dry-run option.
             for shell in ("bash", "zsh"):
                 if not shutil.which(shell):
                     continue
-                foreground = ["before", "task", "after"]
+                foreground = ["before", "config", "task", "after"]
                 for command, code, expected in (
                     ("dcpu test", 0, foreground),
                     ("dcpub test", 47, foreground),
