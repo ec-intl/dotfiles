@@ -38,8 +38,17 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(eligible(image, set(), cutoff))
         self.assertFalse(eligible(image, {"id"}, cutoff))
         # 2. Check aliases, deployment tags and service ownership independently.
+        named = dict(image, RepoTags=["example:current"])
+        self.assertFalse(eligible(named, set(), cutoff))
+        image["Config"]["Labels"] = {"com.docker.compose.service": "ci-external"}
+        self.assertFalse(eligible(named, set(), cutoff))
+        image["Config"]["Labels"] = {"com.docker.compose.service": "ci-testing"}
+        self.assertTrue(eligible(named, set(), cutoff))
+        # 3. Confirm independent safeguards still apply to a supported CI service.
         for tags in (["x", "y"], ["backup"], ["production"], ["rollback"]):
             self.assertFalse(eligible(dict(image, RepoTags=tags), set(), cutoff))
+        published = dict(named, RepoDigests=["example@sha256:" + "a" * 64])
+        self.assertFalse(eligible(published, set(), cutoff))
         image["Config"]["Labels"] = {"com.docker.compose.service": "database"}
         self.assertFalse(eligible(image, set(), cutoff))
 

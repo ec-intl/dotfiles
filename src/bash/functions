@@ -9,7 +9,7 @@ esac
 
 # 1. Send each message to the installed formatter, or print its text during setup.
 dotfiles_message() {
-  local formatter="$HOME/.local/share/dcpu/operator/bin/python"
+  local formatter="$HOME/.local/share/dotfiles/venv/bin/python"
   if [ -x "$formatter" ] && TZ=America/St_Lucia "$formatter" -I -m ptcolors -- "$1" "$2" 2>/dev/null; then
     return 0
   fi
@@ -172,7 +172,7 @@ make_default_directories() {
   makedir() {
     if [ ! -d "${HOME}/$1" ]; then
       # The server also sources this file before the interactive runtime exists.
-      if [[ -t 1 && -x "$HOME/.local/share/dcpu/operator/bin/python" ]]; then
+      if [[ -t 1 && -x "$HOME/.local/share/dotfiles/venv/bin/python" ]]; then
         imsg "Creating the $1 directory..."
       fi
       mkdir -p "${HOME}/$1"
@@ -243,13 +243,7 @@ purge_docker() {
 _eci_make() (
   unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEFILES MAKEOVERRIDES MAKELEVEL
   local recipe="$HOME/dotfiles/Makefile"
-  case "$1" in
-    operator-start|operator-client)
-      # 1.1 Pass the operator's own diagnostic stream around Make's error banner.
-      ECI_OPERATOR_STDERR=3 command make -rR --no-print-directory -f "$recipe" "$1" 3>&2 2>/dev/null
-      ;;
-    *) command make -rR --no-print-directory -f "$recipe" "$1" ;;
-  esac
+  command make -rR --no-print-directory -f "$recipe" "$1"
 )
 
 _eci_compose() {
@@ -307,24 +301,6 @@ _eci_site_server() {
   "$@"
 }
 
-eci-operator() {
-  # 1. Check the installed files before invoking a fixed target.
-  if [[ ! -x "$HOME/.local/share/dcpu/operator/bin/python" ||
-        ! -r "$HOME/.local/share/dotfiles/site/operator_service.py" ||
-        ! -r "$HOME/dotfiles/Makefile" ]] || ! command -v make >/dev/null; then
-    emsg "C_INSTALL" >&2
-    return 1
-  fi
-  # 2. Keep client fields out of Make's option and target parser.
-  if [[ $# -eq 1 && "$1" == start ]]; then
-    _eci_make operator-start
-  elif [[ $# -eq 4 ]]; then
-    ECI_VERB="$1" ECI_ACTOR="$2" ECI_APP="$3" ECI_JOB="$4" _eci_make operator-client
-  else
-    emsg "C01" >&2
-    return 2
-  fi
-}
 dcpd() { _eci_compose down "$@"; }
 dcpb() { _eci_compose build "$@"; }
 dcpub() { _eci_compose up-build "$@"; }
