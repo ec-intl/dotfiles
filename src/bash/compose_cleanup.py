@@ -102,16 +102,17 @@ class ImageRetention:
                 "keep",
                 "production",
                 "deploy",
-                "operator",
                 "release",
                 "restore",
                 "protected",
             )
         ):
             return False
-        # 3. Keep ambiguous service images and multiply tagged images for review.
+        # 3. Preserve registry images and named images without a CI owner.
+        if image.get("RepoDigests"):
+            return False
         service = labels.get("com.docker.compose.service", "")
-        if service and not service.startswith("ci-"):
+        if (service or tags) and service not in CI_SERVICES:
             return False
         if re.search(r"(^|[-/:_. ])(prod|bak|stable|live)([-/:_. ]|$)", metadata):
             return False
