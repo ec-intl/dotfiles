@@ -70,6 +70,11 @@ Use `dcpu PROFILE` for `docker compose --profile PROFILE up`. Use
 `dcpub PROFILE` to build first. The helpers accept exactly one profile.
 They ignore repository task registrations and reject extra arguments.
 
+For a single service with the same name as its profile, both helpers return
+the container’s exit status. If Compose cannot list the services, the helpers
+stop before startup. CI profiles, `*` and projects with multiple services
+keep their usual Compose behavior.
+
 Use the repository's Makefile for host work and multi-step workflows.
 Run `make` in this checkout to see the available commands.
 

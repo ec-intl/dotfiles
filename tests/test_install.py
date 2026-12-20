@@ -300,8 +300,8 @@ class InstalledHelpers(unittest.TestCase):
             '#!/bin/sh\ntouch intercepted\nprintf "%s\\n" "$@"\nexit 46\n'
         )
         commands = {
-            "dcpu": "up",
-            "dcpub": "up --build",
+            "dcpu": "up --exit-code-from review",
+            "dcpub": "up --build --exit-code-from review",
             "dcpd": "down",
             "dcpb": "build",
             "dcpud": "up -d",
@@ -322,7 +322,9 @@ class InstalledHelpers(unittest.TestCase):
                     [
                         shell,
                         "-c",
-                        '. "$1" >/dev/null; shift; docker() { echo "$@"; return 47; }; "$@"',
+                        '. "$1" >/dev/null; shift; '
+                        'docker() { if [ "$4" = config ]; then echo review; '
+                        'else echo "$@"; return 47; fi; }; "$@"',
                         "test",
                         str(home / ("." + shell + "rc")),
                         *args,
