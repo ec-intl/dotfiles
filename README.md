@@ -76,7 +76,8 @@ Run `make` in this checkout to see the available commands.
 On a Mac using the standard local Docker Desktop engine and Python 3,
 both commands remove unreferenced images older than six hours before and
 after a task, including on failure. They keep backups, deployment and
-rollback images, ambiguous service images and images with multiple tags.
+rollback images, images with registry digests, images with multiple tags
+and named images outside the three CI services below.
 The installed Makefile runs the cleanup hooks.
 
 For `ci-testing`, `ci-linting` and `ci-docs`, the helpers read Compose's

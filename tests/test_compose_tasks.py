@@ -76,7 +76,7 @@ class ComposeProfiles(unittest.TestCase):
 
                 # 2. Install a stale registration that would leave a marker if invoked.
                 (root / ".eci").mkdir()
-                (root / ".eci/compose-tasks").write_text("preview\noperator\n*\n")
+                (root / ".eci/compose-tasks").write_text("preview\nreview\n*\n")
                 handler = root / ".eci/compose-task"
                 handler.write_text("#!/bin/sh\ntouch intercepted\nexit 46\n")
                 handler.chmod(0o755)
@@ -92,7 +92,6 @@ class ComposeProfiles(unittest.TestCase):
                     for profile in (
                         "production",
                         "preview",
-                        "operator",
                         "review",
                         "generate",
                         "upload",
@@ -108,7 +107,7 @@ class ComposeProfiles(unittest.TestCase):
                         ("../preview",),
                         ("preview;echo bad",),
                         ("preview", "two words"),
-                        ("operator", "start"),
+                        ("generate", "extra"),
                     ):
                         self.assertEqual(run(helper, *invalid), (2, []))
                 self.assertFalse((root / "intercepted").exists())

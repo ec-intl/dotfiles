@@ -9,13 +9,10 @@ esac
 
 # 1. Send each message to the installed formatter, or print its text during setup.
 dotfiles_message() {
-  local formatter
-  # An automatic pull or an interrupted install can leave only the previous formatter.
-  for formatter in "$HOME/.local/share/dotfiles/venv/bin/python" "$HOME/.local/share/dcpu/operator/bin/python"; do
-    if [ -x "$formatter" ] && TZ=America/St_Lucia "$formatter" -I -m ptcolors -- "$1" "$2" 2>/dev/null; then
-      return 0
-    fi
-  done
+  local formatter="$HOME/.local/share/dotfiles/venv/bin/python"
+  if [ -x "$formatter" ] && TZ=America/St_Lucia "$formatter" -I -m ptcolors -- "$1" "$2" 2>/dev/null; then
+    return 0
+  fi
   printf '%s\n' "$2"
 }
 msg() {
