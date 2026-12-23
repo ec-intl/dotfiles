@@ -300,17 +300,34 @@ _eci_managed_compose() (
 
 dcpu() { _eci_compose up "$@"; }
 
-_eci_site_server() {
-  # 1. Load only the site installed for this account.
-  local site="$HOME/.local/share/dotfiles/site/server-startup.sh"
-  if [[ ! -r "$site" ]]; then
-    emsg "C_INSTALL" >&2
-    return 2
-  fi
-  # shellcheck disable=SC1090
-  source "$site" || return $?
-  "$@"
-}
+# Install the optional site link from an existing ECIHelper production checkout.
+_eci_initialize_site() (
+  # 1. Run in interactive Bash and Zsh, preserving any existing site entry.
+  case $- in *i*) ;; *) return 0 ;; esac
+  local site="$HOME/.local/share/dotfiles/site" checkout root origin changes
+  [[ ! -e "$site" && ! -L "$site" ]] || return 0
+
+  # 2. Require an owner-controlled checkout root on the ECIHelper production branch.
+  for checkout in "$HOME/pysrc/ECIHelper" "$HOME/ECIHelper"; do
+    [[ -O "$checkout" && -r "$checkout/operations/Makefile" ]] || continue
+    root=$(git -C "$checkout" rev-parse --show-prefix) || continue
+    [[ -z "$root" ]] || continue
+    origin=$(git -C "$checkout" config --local --get remote.origin.url) || continue
+    case ${origin%.git} in
+      git@github.com:ec-intl/ECIHelper|https://github.com/ec-intl/ECIHelper) ;;
+      *) continue ;;
+    esac
+    [[ $(git -C "$checkout" symbolic-ref --quiet HEAD) == refs/heads/production ]] || continue
+    changes=$(git -C "$checkout" status --porcelain) || continue
+    [[ -z "$changes" ]] || continue
+
+    # 3. Let the installed helper verify its files and create the site link.
+    unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEFILES MAKEOVERRIDES MAKELEVEL
+    command make -rR --no-print-directory -C "$checkout/operations" install ||
+      wmsg "ECIHelper could not install its terminal files from $checkout." >&2
+    break
+  done
+)
 
 dcpd() { _eci_compose down "$@"; }
 dcpb() { _eci_compose build "$@"; }
@@ -318,3 +335,5 @@ dcpub() { _eci_compose up-build "$@"; }
 dcpud() { _eci_compose up-detached "$@"; }
 # Run functions
 make_default_directories
+
+_eci_initialize_site
