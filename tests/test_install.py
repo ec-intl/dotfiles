@@ -1,4 +1,4 @@
-"""Verify public installations, updates and optional site command dispatch."""
+"""Verify public installations, server dispatch and optional site initialization."""
 
 import os
 import shutil
@@ -354,50 +354,158 @@ class InstalledHelpers(unittest.TestCase):
                 self.assertIn("C_SYNTAX", invalid.stderr)
             self.assertFalse(marker.exists())
 
-    def test_site_commands(self):
-        """Check private server dispatch from outside the installation.
+    def test_server_commands(self):
+        """Run server commands from an unrelated directory without a site package.
 
         :returns: None.
         :rtype: None
-        :raises OSError: The fixture cannot install its command doubles or start a shell.
-        :raises AssertionError: A command reads local code or changes its arguments.
+        :raises OSError: The fixture cannot install command doubles or launch a shell.
+        :raises AssertionError: A command changes the lifecycle or masks failure.
         """
-        # 1. A public installation must never run commands from the caller's directory.
-        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin"}
-        (self.cwd / "Makefile").write_text("$(shell touch intercepted)\n")
-        for command in ("start-server", "stop-server", "restart-server"):
-            result = subprocess.run(
-                [str(self.home / "dotfiles/bin" / command), "demo"],
-                cwd=self.cwd,
-                env=env,
-                capture_output=True,
-                text=True,
+        # 1. Log the commands that would use the checkout or Docker daemon.
+        tools = self.home / "tools"
+        tools.mkdir()
+        for name in ("git", "docker"):
+            command = tools / name
+            command.write_text(
+                "#!/bin/bash\n"
+                f'echo "{name} $*" >> "$CALLS"\n'
+                f'if [[ "{name} $*" == "$FAIL" ]]; then exit 47; fi\n'
+                'if [[ "$*" == "compose --profile production config --images" ]]; then\n'
+                "    echo registry.example/demo:production\n"
+                "fi\n"
             )
-            self.assertEqual(result.returncode, 2)
-            self.assertIn("C_INSTALL", result.stderr)
-        # 2. Put doubles in this user's site directory without changing the shared seed.
+            command.chmod(0o700)
+        (self.home / "demo").mkdir()
+        calls = self.home / "calls"
+        env = {
+            "HOME": str(self.home),
+            "PATH": f"{tools}:/usr/bin:/bin",
+            "CALLS": str(calls),
+        }
+        commands = {
+            "start": [
+                "git checkout production",
+                "git pull",
+                "docker info",
+                "docker compose --profile production config --images",
+                "docker pull registry.example/demo:production",
+                "docker pull registry.example/ecisite:dante-proxy",
+                "docker pull registry.example/ecisite:squid-proxy",
+                "docker compose --profile production up -d",
+            ],
+            "stop": ["docker compose --profile production down"],
+        }
+        commands["restart"] = commands["stop"] + commands["start"]
+        # 2. Check each installed entry point and require stop before restart.
+        for action, expected in commands.items():
+            with self.subTest(action=action):
+                calls.write_text("")
+                executable = self.home / "dotfiles/bin" / f"{action}-server"
+                result = subprocess.run(
+                    [str(executable), "demo"],
+                    cwd=self.cwd,
+                    env=env,
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls.read_text().splitlines(), expected)
+        calls.write_text("")
+        result = subprocess.run(
+            [str(executable), "demo", "staging"],
+            cwd=self.cwd,
+            env={**env, "FAIL": "docker compose --profile staging down"},
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 47, result.stderr)
+        self.assertEqual(
+            calls.read_text().splitlines(), ["docker compose --profile staging down"]
+        )
+
+    def test_interactive_site_initialization(self):
+        """Link a clean production checkout only when an interactive shell opens.
+
+        :returns: None.
+        :rtype: None
+        :raises OSError: The fixture cannot prepare the checkout or start the shells.
+        :raises subprocess.CalledProcessError: The fixture Git command fails.
+        :raises AssertionError: Startup mishandles a missing or existing site link.
+        """
+        # 1. Use a local checkout and a fixture target with the site install interface.
         shared = self.home / ".local"
         shared.unlink()
-        site = shared / "share/dotfiles/site"
-        site.mkdir(parents=True)
-        (shared / "share/dotfiles/venv").symlink_to(
+        prefix = shared / "share/dotfiles"
+        prefix.mkdir(parents=True)
+        (prefix / "venv").symlink_to(
             self.distribution.home / ".local/share/dotfiles/venv"
         )
-        (site / "server-startup.sh").write_text(
-            "".join(
-                f'_eci_{action}_server() {{ echo "{action} $*"; return 47; }}\n'
-                for action in ("start", "stop", "restart")
-            )
+        site = prefix / "site"
+        checkout = self.home / "pysrc/ECIHelper"
+        operations = checkout / "operations"
+        operations.mkdir(parents=True)
+        (operations / "Makefile").write_text(
+            'install:\n\tln -s "$(CURDIR)" "$$HOME/.local/share/dotfiles/site"\n'
         )
-        # 3. Check the installed server commands from an unrelated directory.
-        for action in ("start", "stop", "restart"):
-            result = subprocess.run(
-                [str(self.home / "dotfiles/bin" / f"{action}-server"), "demo"],
-                cwd=self.cwd,
-                env=env,
-                capture_output=True,
-                text=True,
+        env = {
+            "HOME": str(self.home),
+            "PATH": "/usr/bin:/bin",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        for command in (
+            ["git", "init", "-b", "production"],
+            [
+                "git",
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ec-intl/ECIHelper.git",
+            ],
+            ["git", "add", "."],
+            [
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "Site files",
+            ],
+        ):
+            subprocess.run(
+                command, cwd=checkout, env=env, capture_output=True, check=True
             )
-            self.assertEqual(result.returncode, 47, result.stderr)
-            self.assertEqual(result.stdout.strip(), f"{action} demo")
-        self.assertFalse((self.cwd / "intercepted").exists())
+        # 2. Check noninteractive sourcing and initialization from both shell startup files.
+        for shell in self.distribution.shells:
+            with self.subTest(shell=shell):
+                subprocess.run(
+                    [shell, "-c", '. "$HOME/dotfiles/src/bash/functions"'],
+                    cwd=self.cwd,
+                    env=env,
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertFalse(site.is_symlink())
+                args = [shell, "-ic", "true"]
+                subprocess.run(
+                    args, cwd=self.cwd, env=env, capture_output=True, check=True
+                )
+                self.assertEqual(site.resolve(), operations)
+                site.unlink()
+                # 3. Leave an existing site link untouched, even if its target is absent.
+                existing = prefix / "previous-site"
+                site.symlink_to(existing)
+                subprocess.run(
+                    args, cwd=self.cwd, env=env, capture_output=True, check=True
+                )
+                self.assertEqual(site.readlink(), existing)
+                site.unlink()
+                # 4. Leave an edited ECIHelper repository unlinked.
+                local_file = checkout / "untracked"
+                local_file.touch()
+                subprocess.run(
+                    args, cwd=self.cwd, env=env, capture_output=True, check=True
+                )
+                self.assertFalse(site.is_symlink())
+                local_file.unlink()

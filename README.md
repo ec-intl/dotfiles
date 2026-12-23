@@ -181,12 +181,19 @@ You can find more information about each dot file in this repository by reading 
 
 If you have any problems with the dotfiles, please open an issue in this repository.
 
-## Optional site commands
+## Server commands and optional site settings
 
-Public installation needs no site credentials. Install your site package
-for `start-server <repository> [branch]`, `stop-server` and `restart-server`.
-These commands load files from `~/.local/share/dotfiles/site` and report
-`C_INSTALL` when the site package is missing.
+Dotfiles supplies `start-server <repository> [branch]`, `stop-server` and
+`restart-server`. The branch defaults to `production`. Start and restart
+use the application's Compose image to find the registry, or accept the
+existing `AWSECR` setting. Your Docker credential helper supplies registry
+access. A registered service can supply its own preparation task.
+
+The first interactive Bash or Zsh shell links the optional private ECIHelper
+settings from a clean production checkout at `~/pysrc/ECIHelper` or
+`~/ECIHelper`. It uses the checkout's installer and leaves existing site
+links in place. Later shells refresh the linked checkout through ECIHelper.
+The server commands also work on accounts that use dotfiles alone.
 
 Run `./update bash` or `./update zsh` for your shell and open a fresh terminal.
 The installer puts the shared formatter in `~/.local/share/dotfiles/venv`
