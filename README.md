@@ -184,14 +184,18 @@ If you have any problems with the dotfiles, please open an issue in this reposit
 ## Server commands and optional site settings
 
 Dotfiles supplies `start-server <repository> [branch]`, `stop-server` and
-`restart-server`. The branch defaults to `production`. Start and restart
-use the application's Compose image to find the registry, or accept the
-existing `AWSECR` setting. Your Docker credential helper supplies registry
-access. A registered service can supply its own preparation task.
+`restart-server`. The branch defaults to `production`. If Git cannot switch
+to the branch, startup exits before pulling, even if a file shares its name.
+
+Services with a `~/.config/eci/services/<repository>` directory use the
+checkout's task handler for preparation, startup and shutdown. Other services
+use Compose directly. Start and restart use the application's Compose image
+to find the registry, or accept the existing `AWSECR` setting. Your Docker
+credential helper supplies registry access.
 
 The first interactive Bash or Zsh shell links the optional private ECIHelper
 settings from a clean production checkout at `~/pysrc/ECIHelper` or
-`~/ECIHelper`. It uses the checkout's installer and leaves existing site
+`~/ECIHelper`. It runs `operations/Makefile` explicitly and leaves existing site
 links in place. Later shells refresh the linked checkout through ECIHelper.
 The server commands also work on accounts that use dotfiles alone.
 

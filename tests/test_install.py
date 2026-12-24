@@ -376,7 +376,13 @@ class InstalledHelpers(unittest.TestCase):
                 "fi\n"
             )
             command.chmod(0o700)
-        (self.home / "demo").mkdir()
+        # 1.1 Advertise both tasks before the user registers this checkout.
+        tasks = self.home / "demo/.eci"
+        tasks.mkdir(parents=True)
+        (tasks / "compose-tasks").write_text("production\nstaging\n")
+        handler = tasks / "compose-task"
+        handler.write_text('#!/bin/sh\necho "handler $*" >> "$CALLS"\n')
+        handler.chmod(0o700)
         calls = self.home / "calls"
         env = {
             "HOME": str(self.home),
@@ -385,7 +391,7 @@ class InstalledHelpers(unittest.TestCase):
         }
         commands = {
             "start": [
-                "git checkout production",
+                "git switch production",
                 "git pull",
                 "docker info",
                 "docker compose --profile production config --images",
@@ -397,7 +403,7 @@ class InstalledHelpers(unittest.TestCase):
             "stop": ["docker compose --profile production down"],
         }
         commands["restart"] = commands["stop"] + commands["start"]
-        # 2. Check each installed entry point and require stop before restart.
+        # 2. Require Compose for unregistered services, even with a matching task.
         for action, expected in commands.items():
             with self.subTest(action=action):
                 calls.write_text("")
@@ -410,9 +416,10 @@ class InstalledHelpers(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(calls.read_text().splitlines(), expected)
+        restart = self.home / "dotfiles/bin/restart-server"
         calls.write_text("")
         result = subprocess.run(
-            [str(executable), "demo", "staging"],
+            [str(restart), "demo", "staging"],
             cwd=self.cwd,
             env={**env, "FAIL": "docker compose --profile staging down"},
             capture_output=True,
@@ -421,6 +428,58 @@ class InstalledHelpers(unittest.TestCase):
         self.assertEqual(
             calls.read_text().splitlines(), ["docker compose --profile staging down"]
         )
+
+        # 3. Register the same checkout and verify the complete handler sequence.
+        (self.home / ".config/eci/services/demo").mkdir(parents=True)
+        calls.write_text("")
+        result = subprocess.run(
+            [str(restart), "demo"], cwd=self.cwd, env=env, capture_output=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            calls.read_text().splitlines(),
+            [
+                "handler down production",
+                "git switch production",
+                "git pull",
+                "handler prepare production",
+                "handler up-detached production",
+            ],
+        )
+        # 4. A missing registered handler must stop the restart before Git runs.
+        handler.unlink()
+        calls.write_text("")
+        result = subprocess.run(
+            [str(restart), "demo"], cwd=self.cwd, env=env, capture_output=True
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls.read_text(), "")
+
+    def test_start_rejects_tracked_path(self):
+        """Reject a tracked filename when the checkout lacks a branch of that name.
+
+        :returns: None.
+        :rtype: None
+        :raises OSError: The fixture cannot edit a file or launch the command.
+        :raises AssertionError: Startup restores the file or reaches Docker.
+        """
+        # 1. Edit a tracked file in the fixture's local production clone.
+        checkout = self.home / "dotfiles"
+        tracked = checkout / "README.md"
+        tracked.write_text("local edit")
+        docker = self.cwd / "docker"
+        docker.write_text("#!/bin/sh\ntouch docker-called\nexit 1\n")
+        docker.chmod(0o700)
+        # 2. Run real Git and check that startup leaves the edit in place.
+        result = subprocess.run(
+            [str(checkout / "bin/start-server"), checkout.name, tracked.name],
+            cwd=self.cwd,
+            env={"HOME": str(self.home), "PATH": f"{self.cwd}:/usr/bin:/bin"},
+            capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(tracked.read_text(), "local edit")
+        self.assertFalse((checkout / "docker-called").exists())
 
     def test_interactive_site_initialization(self):
         """Link a clean production checkout only when an interactive shell opens.
@@ -476,6 +535,9 @@ class InstalledHelpers(unittest.TestCase):
             subprocess.run(
                 command, cwd=checkout, env=env, capture_output=True, check=True
             )
+        # 1.1 Keep Git clean while offering Make a higher-priority default file.
+        (checkout / ".git/info/exclude").write_text("operations/GNUmakefile\n")
+        (operations / "GNUmakefile").write_text("install:\n\t@false\n")
         # 2. Check noninteractive sourcing and initialization from both shell startup files.
         for shell in self.distribution.shells:
             with self.subTest(shell=shell):
