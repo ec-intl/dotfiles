@@ -321,9 +321,9 @@ _eci_initialize_site() (
     changes=$(git -C "$checkout" status --porcelain) || continue
     [[ -z "$changes" ]] || continue
 
-    # 3. Let the installed helper verify its files and create the site link.
+    # 3. Select the Makefile checked above even if Git ignores another makefile.
     unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEFILES MAKEOVERRIDES MAKELEVEL
-    command make -rR --no-print-directory -C "$checkout/operations" install ||
+    command make -rR --no-print-directory -C "$checkout/operations" -f Makefile install ||
       wmsg "ECIHelper could not install its terminal files from $checkout." >&2
     break
   done

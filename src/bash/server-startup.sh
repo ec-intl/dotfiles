@@ -46,49 +46,44 @@ _eci_validate_server_arguments() {
   fi
 }
 
-_eci_check_server_task() {
-  if [[ ! -x .eci/compose-task ]] || ! grep -Fxq -- "$1" .eci/compose-tasks; then
-    emsg "Registered service requires an executable .eci/compose-task and listed task: $1" >&2
+# Run an operation for a registered branch and return the handler's status.
+_eci_server_task() {
+  # 1. Require the checkout to list the branch and supply an executable handler.
+  if [[ ! -x .eci/compose-task ]] || ! grep -Fxq -- "$2" .eci/compose-tasks; then
+    emsg "Registered service requires an executable .eci/compose-task and listed task: $2" >&2
     return 1
   fi
+  # 2. Pass the operation and branch to the installed server-task target.
+  ECI_OPERATION="$1" ECI_BRANCH="$2" _eci_make server-task
 }
 
-_eci_server_operation() {
-  # 1. Keep registered service handlers separate from generic Compose profiles.
-  if [[ -f .eci/compose-tasks ]] && grep -Fxq -- "$2" .eci/compose-tasks; then
-    _eci_check_server_task "$2" || return $?
-    ECI_OPERATION="$1" ECI_BRANCH="$2" _eci_make server-task
-  else
-    _eci_compose "$1" "$2"
-  fi
-}
-
+# Update the requested branch and start its service unless preparation fails.
 _eci_start_server() (
   set -eo pipefail
   _eci_validate_server_arguments start-server "$@" || exit "$?"
   repository="$1"
   branch="${2-production}"
-  registration="$HOME/.config/eci/services/$repository"
-  # 1. Use the selected checkout's Compose configuration for image preparation.
+  local dispatch=_eci_compose
+  # 1. Switch branches before pulling so Git cannot restore a same-named file.
   local -a _eci_pull_reports=()
   imsg "Updating $repository checkout to $branch..."
   cd "$HOME/$repository" || exit "$?"
-  git checkout "$branch" || exit "$?"
+  git switch "$branch" || exit "$?"
   git pull || exit "$?"
   imsg "Starting $repository ($branch)..."
-  # 2. Delegate image preparation to a registered service, or pull its profile.
-  if [[ -d "$registration" ]]; then
+  # 2. Use the same service registration for preparation and startup.
+  if [[ -d "$HOME/.config/eci/services/$repository" ]]; then
+    dispatch=_eci_server_task
     unset ECI_SERVER_IMAGES_READY
-    _eci_check_server_task "$branch" || exit "$?"
-    _eci_server_operation prepare "$branch" || exit "$?"
+    "$dispatch" prepare "$branch" || exit "$?"
   else
     _eci_prepare_server_images "$repository" "$branch" || exit "$?"
     export ECI_SERVER_IMAGES_READY="$repository:$branch"
   fi
   if [[ "$branch" == staging ]]; then
-    _eci_server_operation up "$branch" || exit "$?"
+    "$dispatch" up "$branch" || exit "$?"
   else
-    _eci_server_operation up-detached "$branch" || exit "$?"
+    "$dispatch" up-detached "$branch" || exit "$?"
   fi
   # 3. Keep reports on failure. Remove only the paths this run reserved.
   if (( ${#_eci_pull_reports[@]} )); then
@@ -97,6 +92,7 @@ _eci_start_server() (
   kmsg 'Server started successfully.'
 )
 
+# Stop the requested service and propagate a failed shutdown to restart.
 _eci_stop_server() (
   set -eo pipefail
   _eci_validate_server_arguments stop-server "$@" || exit "$?"
@@ -104,10 +100,12 @@ _eci_stop_server() (
   branch="${2-production}"
   cd "$HOME/$repository" || exit "$?"
   imsg "Stopping $repository ($branch)..."
+  # 1. Ignore checkout tasks unless the user registered this service.
   if [[ -d "$HOME/.config/eci/services/$repository" ]]; then
-    _eci_check_server_task "$branch" || exit "$?"
+    _eci_server_task down "$branch" || exit "$?"
+  else
+    _eci_compose down "$branch" || exit "$?"
   fi
-  _eci_server_operation down "$branch" || exit "$?"
   kmsg 'Server stopped successfully.'
 )
 
