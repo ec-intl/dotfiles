@@ -373,10 +373,11 @@ class InstalledHelpers(unittest.TestCase):
                 f'if [[ "{name} $*" == "$FAIL" ]]; then exit 47; fi\n'
                 'case "$*" in\n'
                 '  "compose --profile production config --images")\n'
-                '    echo registry.example/demo:production; echo "${PROXY:-nginx:latest}" ;;\n'
+                '    echo "${APP-registry.example/demo:production}"; echo "${PROXY:-nginx:latest}" ;;\n'
                 '  "image inspect "*) echo current ;;\n'
-                '  "compose --profile production ps --orphans=false -q") echo "${CONTAINER-app}" ;;\n'
-                '  "container inspect "*) echo "${REF-registry.example/demo:production} '
+                '  "compose --profile production ps --all --orphans=false -q") echo "${CONTAINER-app}" ;;\n'
+                '  "container inspect "*) [[ "${!#}" == stopped ]] && ACTIVE=false\n'
+                '    echo "${REF-registry.example/demo:production} '
                 '${RUNNING-current} ${ACTIVE-true}" ;;\n'
                 'esac\n'
             )
@@ -404,7 +405,7 @@ class InstalledHelpers(unittest.TestCase):
                 app_pull,
                 "docker image inspect --format {{.Id}} registry.example/demo:production",
                 "docker compose --profile production up -d",
-                "docker compose --profile production ps --orphans=false -q",
+                "docker compose --profile production ps --all --orphans=false -q",
                 "docker container inspect --format {{.Config.Image}} {{.Image}} {{.State.Running}} app",
             ],
             "stop": ["docker compose --profile production down"],
@@ -441,12 +442,14 @@ class InstalledHelpers(unittest.TestCase):
         for shell in self.distribution.shells:
             for override, status in (
                 ({"PROXY": proxy}, 0),
+                ({"APP": "demo:production", "REF": "demo:production", "PROXY": "ecisite:squid-proxy"}, 0),
+                ({"CONTAINER": "app\nstopped"}, 1),
                 ({"FAIL": app_pull}, 47),
                 ({"RUNNING": "stale"}, 1),
                 ({"CONTAINER": ""}, 1),
                 ({"ACTIVE": "false"}, 1),
                 ({"REF": "nginx:latest"}, 1),
-                ({"FAIL": "docker compose --profile production ps --orphans=false -q"}, 47),
+                ({"FAIL": "docker compose --profile production ps --all --orphans=false -q"}, 47),
             ):
                 with self.subTest(shell=shell, override=override):
                     calls.write_text("")
@@ -461,10 +464,10 @@ class InstalledHelpers(unittest.TestCase):
                         capture_output=True,
                     )
                     log = calls.read_text().splitlines()
-                    self.assertIn(app_pull, log)
+                    self.assertIn("docker pull " + override.get("APP", "registry.example/demo:production"), log)
                     self.assertEqual(result.returncode, status, result.stderr)
                     if "PROXY" in override:
-                        self.assertIn(f"docker pull {proxy}", log)
+                        self.assertIn("docker pull " + override["PROXY"], log)
                     elif override.get("FAIL") == app_pull:
                         self.assertEqual(log[-1], app_pull)
                     elif "RUNNING" in override:

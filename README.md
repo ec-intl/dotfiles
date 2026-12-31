@@ -189,14 +189,15 @@ to the branch, startup exits before pulling, even if a file shares its name.
 
 Services with a `~/.config/eci/services/<repository>` directory use the
 checkout's task handler for preparation, startup and shutdown. Other services
-use Compose directly. Start and restart pull from the registry in the
-Compose image that matches `<repository>:<branch>`. They use `AWSECR` or
+use Compose directly. Start and restart pull the exact Compose image
+that matches `<repository>:<branch>`. They use `AWSECR` or
 `aws_ecr` only when Compose lists no matching image. A failed Compose lookup
 or pull stops startup. The commands pull the Dante and Squid proxies only
 when the profile lists them. Your Docker credential helper supplies registry access.
 
 For a detached Compose start, the command prints the application image ID
-only after it finds a running container with the matching reference and ID.
+only if it finds at least one matching container and every matching
+container runs that image ID.
 If verification fails, check the reported IDs and the pull reports in
 `~/deployments`. This check does not test HTTP readiness.
 

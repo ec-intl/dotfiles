@@ -11,9 +11,9 @@ _eci_prepare_server_images() {
   images=$(docker compose --profile "$branch" config --images) || return "$?"
   local -a proxies=()
   while IFS= read -r image; do
-    case "$image" in
-      */"$repository:$branch") application="$image" ;;
-      */ecisite:dante-proxy|*/ecisite:squid-proxy) proxies+=("$image") ;;
+    case "${image##*/}" in
+      "$repository:$branch") application="$image" ;;
+      ecisite:dante-proxy|ecisite:squid-proxy) proxies+=("$image") ;;
     esac
   done <<< "$images"
   if [[ -z "$application" ]]; then
@@ -45,7 +45,7 @@ _eci_prepare_server_images() {
 _eci_verify_server_image() {
   local profile="$1" reference="$2" expected="$3" ids id details name actual running found=''
   # 1. Match by image reference, since service and container names vary by site.
-  ids=$(docker compose --profile "$profile" ps --orphans=false -q) || return "$?"
+  ids=$(docker compose --profile "$profile" ps --all --orphans=false -q) || return "$?"
   while IFS= read -r id; do
     [[ -n "$id" ]] || continue
     details=$(docker container inspect --format '{{.Config.Image}} {{.Image}} {{.State.Running}}' "$id") || return "$?"
