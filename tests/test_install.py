@@ -371,9 +371,15 @@ class InstalledHelpers(unittest.TestCase):
                 "#!/bin/bash\n"
                 f'echo "{name} $*" >> "$CALLS"\n'
                 f'if [[ "{name} $*" == "$FAIL" ]]; then exit 47; fi\n'
-                'if [[ "$*" == "compose --profile production config --images" ]]; then\n'
-                "    echo registry.example/demo:production\n"
-                "fi\n"
+                'case "$*" in\n'
+                '  "compose --profile production config --images")\n'
+                '    echo "${APP-registry.example/demo:production}"; echo "${PROXY:-nginx:latest}" ;;\n'
+                '  "image inspect "*) echo current ;;\n'
+                '  "compose --profile production ps --all --orphans=false -q") echo "${CONTAINER-app}" ;;\n'
+                '  "container inspect "*) [[ "${!#}" == stopped ]] && ACTIVE=false\n'
+                '    echo "${REF-registry.example/demo:production} '
+                '${RUNNING-current} ${ACTIVE-true}" ;;\n'
+                'esac\n'
             )
             command.chmod(0o700)
         # 1.1 Advertise both tasks before the user registers this checkout.
@@ -389,16 +395,18 @@ class InstalledHelpers(unittest.TestCase):
             "PATH": f"{tools}:/usr/bin:/bin",
             "CALLS": str(calls),
         }
+        app_pull = "docker pull registry.example/demo:production"
         commands = {
             "start": [
                 "git switch production",
                 "git pull",
                 "docker info",
                 "docker compose --profile production config --images",
-                "docker pull registry.example/demo:production",
-                "docker pull registry.example/ecisite:dante-proxy",
-                "docker pull registry.example/ecisite:squid-proxy",
+                app_pull,
+                "docker image inspect --format {{.Id}} registry.example/demo:production",
                 "docker compose --profile production up -d",
+                "docker compose --profile production ps --all --orphans=false -q",
+                "docker container inspect --format {{.Config.Image}} {{.Image}} {{.State.Running}} app",
             ],
             "stop": ["docker compose --profile production down"],
         }
@@ -428,6 +436,43 @@ class InstalledHelpers(unittest.TestCase):
         self.assertEqual(
             calls.read_text().splitlines(), ["docker compose --profile staging down"]
         )
+
+        # 2.1 A stale shell default must not redirect a pull or mask an old container.
+        proxy = "proxy.example/ecisite:squid-proxy"
+        for shell in self.distribution.shells:
+            for override, status in (
+                ({"PROXY": proxy}, 0),
+                ({"APP": "demo:production", "REF": "demo:production", "PROXY": "ecisite:squid-proxy"}, 0),
+                ({"CONTAINER": "app\nstopped"}, 1),
+                ({"FAIL": app_pull}, 47),
+                ({"RUNNING": "stale"}, 1),
+                ({"CONTAINER": ""}, 1),
+                ({"ACTIVE": "false"}, 1),
+                ({"REF": "nginx:latest"}, 1),
+                ({"FAIL": "docker compose --profile production ps --all --orphans=false -q"}, 47),
+            ):
+                with self.subTest(shell=shell, override=override):
+                    calls.write_text("")
+                    result = subprocess.run(
+                        [shell, "-c", "restart-server demo"],
+                        cwd=self.cwd,
+                        env={
+                            **env, **override,
+                            "PATH": f"{restart.parent}:{env['PATH']}",
+                            "AWSECR": "old.example",
+                        },
+                        capture_output=True,
+                    )
+                    log = calls.read_text().splitlines()
+                    self.assertIn("docker pull " + override.get("APP", "registry.example/demo:production"), log)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    if "PROXY" in override:
+                        self.assertIn("docker pull " + override["PROXY"], log)
+                    elif override.get("FAIL") == app_pull:
+                        self.assertEqual(log[-1], app_pull)
+                    elif "RUNNING" in override:
+                        self.assertIn(b"stale", result.stderr)
+                        self.assertNotIn(b"Server started successfully", result.stdout)
 
         # 3. Register the same checkout and verify the complete handler sequence.
         (self.home / ".config/eci/services/demo").mkdir(parents=True)
