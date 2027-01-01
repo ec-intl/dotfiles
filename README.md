@@ -71,7 +71,9 @@ Use `dcpu PROFILE` for `docker compose --profile PROFILE up`. Use
 They ignore repository task registrations and reject extra arguments.
 
 For a single service with the same name as its profile, both helpers return
-the container’s exit status. If Compose cannot list the services, the helpers
+the container’s exit status. The helpers replace Compose’s standalone
+abort notice with “Stopping Compose after container exit.” Check the exit
+code for success or failure. Service logs retain their original text. If Compose cannot list the services, the helpers
 stop before startup. CI profiles, `*` and projects with multiple services
 keep their usual Compose behavior.
 

@@ -40,6 +40,9 @@ class ComposeProfiles(unittest.TestCase):
                     '  printf "%s\\n" "$SERVICES"\n'
                     '  exit "$CONFIG_STATUS"\n'
                     "fi\n"
+                    'echo "Aborting on container exit..."\n'
+                    'echo "worker | Aborting on container exit..." >&2\n'
+                    'echo "worker exited with code $DOCKER_STATUS" >&2\n'
                     'exit "$DOCKER_STATUS"\n'
                 )
                 binary.chmod(0o755)
@@ -78,6 +81,22 @@ class ComposeProfiles(unittest.TestCase):
                         capture_output=True,
                         check=False,
                     )
+                    if (
+                        env["SERVICES"] == "worker"
+                        and args[1:] == ("worker",)
+                        and env["CONFIG_STATUS"] == "0"
+                    ):
+                        self.assertEqual(
+                            result.stdout.strip(),
+                            "Stopping Compose after container exit.",
+                        )
+                        self.assertEqual(
+                            result.stderr.splitlines(),
+                            [
+                                "worker | Aborting on container exit...",
+                                "worker exited with code " + env["DOCKER_STATUS"],
+                            ],
+                        )
                     return result.returncode, (
                         log.read_text().splitlines() if log.exists() else []
                     )
